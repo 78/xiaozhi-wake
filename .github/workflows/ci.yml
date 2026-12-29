@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run C99 unit tests with pretrained models
+        run: ./tests/run_tests.sh models/xzwk-v1-small.xzwk models/xzwk-v1-tiny.xzwk
+      - name: Verify portable CMake static library build
+        run: cmake -B build && cmake --build build
+      - name: Verify WebAssembly module and offline G2P in Node.js
+        run: node demo/test_wasm_node.mjs
+      - name: Check Python tools and training script syntax
+        run: python3 -m py_compile tools/xz_uni448.py tools/xz_g2p.py tools/pack_xz_assets.py training/*.py

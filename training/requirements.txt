@@ -1,0 +1,6 @@
+torch>=2.2
+numpy>=1.24
+scipy>=1.11
+soundfile>=0.12
+pypinyin>=0.51
+g2p_en>=2.1
