@@ -183,7 +183,7 @@ def main():
     ap.add_argument("--dual-head", "--multi-head", dest="dual_head", action="store_true",
                     help="Use Uni448 v2 Decoupled Multi-Head decoder (mode=2: [0..405] ZH + [445,406..444] EN)")
     ap.add_argument("--merge-base-assets", type=str, default=None,
-                    help="Merge xz_kws.xzwk + index.json['xz_kws'] into an existing UI generated_assets.bin")
+                    help="Merge xiaozhi_wake.xzwk + index.json['xiaozhi_wake'] into an existing UI generated_assets.bin")
     ap.add_argument("--test-mode", action="store_true",
                     help="Keep wake-word engine continuously active without entering dialogue")
     ap.add_argument("--out", required=True, help="Output assets.bin path")
@@ -248,8 +248,8 @@ def main():
         print(f"  Keyword '{kw}' (base={custom_thr if custom_thr is not None else threshold:.2f}, off={kw_sens_off:+.2f}, eff={eff_t:.2f}, en={enabled}) -> {len(toks)} tokens: {tok_names}")
         kw_list.append(item)
 
-    xz_kws_obj = {
-        "model": "xz_kws.xzwk",
+    xiaozhi_wake_obj = {
+        "model": "xiaozhi_wake.xzwk",
         "decode_mode": decode_mode,
         "language_mode": args.lang_mode,
         "threshold": threshold,
@@ -286,19 +286,20 @@ def main():
         for fname, fdata in base_files:
             if fname == "index.json":
                 base_index = json.loads(fdata.decode("utf-8"))
-            elif fname == "xz_kws.xzwk":
+            elif fname in ("xiaozhi_wake.xzwk", "xz_kws.xzwk"):
                 continue
             else:
                 merged.append((fname, fdata))
-        base_index["xz_kws"] = xz_kws_obj
+        base_index.pop("xz_kws", None)
+        base_index["xiaozhi_wake"] = xiaozhi_wake_obj
         idx_bytes = json.dumps(base_index, ensure_ascii=False, indent=2).encode("utf-8")
-        out_files = [("index.json", idx_bytes), ("xz_kws.xzwk", xzwk_bytes)] + merged
-        print(f"Merging xz_kws into base UI assets ({len(merged)} preserved UI/font/emoji files)")
+        out_files = [("index.json", idx_bytes), ("xiaozhi_wake.xzwk", xzwk_bytes)] + merged
+        print(f"Merging xiaozhi_wake into base UI assets ({len(merged)} preserved UI/font/emoji files)")
         pack_assets_bin(out_files, args.out)
     else:
-        index_json = {"version": 1, "xz_kws": xz_kws_obj}
+        index_json = {"version": 1, "xiaozhi_wake": xiaozhi_wake_obj}
         idx_bytes = json.dumps(index_json, ensure_ascii=False, indent=2).encode("utf-8")
-        pack_assets_bin([("index.json", idx_bytes), ("xz_kws.xzwk", xzwk_bytes)], args.out)
+        pack_assets_bin([("index.json", idx_bytes), ("xiaozhi_wake.xzwk", xzwk_bytes)], args.out)
 
 
 if __name__ == "__main__":
