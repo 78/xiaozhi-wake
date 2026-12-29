@@ -9,7 +9,89 @@
 #include <math.h>
 #include <string.h>
 
+#ifndef XZ_WAKE_NO_STDLIB
+#include <stdlib.h>
+static void* xz_default_alloc(size_t size, void* ctx) {
+    (void)ctx;
+    return malloc(size);
+}
+static void xz_default_free(void* ptr, void* ctx) {
+    (void)ctx;
+    free(ptr);
+}
+#endif
+
 #define XZ_NEG_INF (-1e9f)
+#define XZ_Q8_NEG_INF ((int16_t)-32768)
+
+static inline int16_t xz_f2q8(float v) {
+    if (v <= -127.5f)
+        return XZ_Q8_NEG_INF;
+    if (v >= 127.5f)
+        return (int16_t)32640;
+    float s = v * 256.0f;
+    return (int16_t)(s >= 0.0f ? (s + 0.5f) : (s - 0.5f));
+}
+
+static inline float xz_q82f(int16_t q) {
+    return (q == XZ_Q8_NEG_INF) ? XZ_NEG_INF : ((float)q * (1.0f / 256.0f));
+}
+
+static inline size_t xz_align2(size_t n) { return (n + 1u) & ~(size_t)1u; }
+static inline size_t xz_align4(size_t n) { return (n + 3u) & ~(size_t)3u; }
+
+static size_t xz_cstr_len(const char* s) {
+    size_t n = 0;
+    if (!s)
+        return 0;
+    while (s[n] != '\0')
+        ++n;
+    return n;
+}
+
+static inline xz_wake_dp_state_t* kw_dp(xz_wake_keyword_t* kw) {
+    return (xz_wake_dp_state_t*)((uint8_t*)kw + kw->dp_off);
+}
+
+static inline const uint16_t* kw_alt_toks(const xz_wake_keyword_t* kw) {
+    return (const uint16_t*)((const uint8_t*)kw + kw->alt_toks_off);
+}
+
+static inline uint16_t* kw_alt_toks_mut(xz_wake_keyword_t* kw) {
+    return (uint16_t*)((uint8_t*)kw + kw->alt_toks_off);
+}
+
+static inline const uint8_t* kw_alt_offsets(const xz_wake_keyword_t* kw) {
+    return (const uint8_t*)kw + kw->alt_offsets_off;
+}
+
+static inline uint8_t* kw_alt_offsets_mut(xz_wake_keyword_t* kw) {
+    return (uint8_t*)kw + kw->alt_offsets_off;
+}
+
+static inline const uint8_t* kw_alt_cnt(const xz_wake_keyword_t* kw) {
+    return (const uint8_t*)kw + kw->alt_cnt_off;
+}
+
+static inline uint8_t* kw_alt_cnt_mut(xz_wake_keyword_t* kw) {
+    return (uint8_t*)kw + kw->alt_cnt_off;
+}
+
+static inline const uint8_t* kw_tok_head(const xz_wake_keyword_t* kw) {
+    return (const uint8_t*)kw + kw->tok_head_off;
+}
+
+static inline uint8_t* kw_tok_head_mut(xz_wake_keyword_t* kw) {
+    return (uint8_t*)kw + kw->tok_head_off;
+}
+
+static inline uint16_t kw_primary_tok(const xz_wake_keyword_t* kw, int i) {
+    return kw_alt_toks(kw)[kw_alt_offsets(kw)[i]];
+}
+
+static int states_for_mode(int n_tokens, int decode_mode) {
+    return (decode_mode == XZ_WAKE_DECODE_PEAK_STAY) ? (2 * n_tokens + 1) : (2 * n_tokens - 1);
+}
 
 /* Resolve which acoustic head owns token `tok` (defaults to head 0). */
 static uint8_t resolve_token_head(const xz_wake_decoder_t* dec, uint16_t tok) {
@@ -22,38 +104,50 @@ static uint8_t resolve_token_head(const xz_wake_decoder_t* dec, uint16_t tok) {
     return 0;
 }
 
+static void refresh_single_keyword_heads(const xz_wake_decoder_t* dec, xz_wake_keyword_t* kw) {
+    if (!kw || kw->n_tokens == 0)
+        return;
+    uint8_t* th = kw_tok_head_mut(kw);
+    uint8_t mask = 0;
+    for (int i = 0; i < (int)kw->n_tokens; ++i) {
+        uint8_t h = (dec->num_heads > 0) ? resolve_token_head(dec, kw_primary_tok(kw, i)) : 0;
+        th[i] = h;
+        mask |= (uint8_t)(1u << h);
+    }
+    kw->head_mask = mask ? mask : 1u;
+}
+
 static void refresh_keyword_heads(xz_wake_decoder_t* dec) {
+    if (!dec->keywords)
+        return;
     for (int k = 0; k < dec->num_keywords; ++k) {
-        xz_wake_keyword_t* kw = &dec->keywords[k];
-        uint8_t mask = 0;
-        for (int i = 0; i < kw->n_tokens; ++i) {
-            uint8_t h = resolve_token_head(dec, kw->alt_tok[i][0]);
-            kw->tok_head[i] = h;
-            mask |= (uint8_t)(1u << h);
+        if (dec->keywords[k]) {
+            refresh_single_keyword_heads(dec, dec->keywords[k]);
         }
-        kw->head_mask = mask ? mask : 1u;
     }
 }
 
-static void reset_kw_dp(xz_wake_keyword_t* kw, int decode_mode) {
-    int n_states = 2 * kw->n_tokens + 1;
-    for (int s = 0; s < n_states; ++s) {
-        kw->dp_score[s] = XZ_NEG_INF;
-        kw->dp_prev_min[s] = XZ_NEG_INF;
-        kw->dp_cur_peak[s] = XZ_NEG_INF;
-        kw->dp_pref[s] = 0.0f;
-        kw->dp_pref_min[s] = 0.0f;
-        kw->dp_start[s] = (decode_mode != XZ_WAKE_DECODE_PEAK_STAY) ? 0 : -1;
-        kw->dp_gap[s] = 0;
-        kw->dp_nb[s] = 0;
-        kw->dp_nb_mask[s] = 0;
+void xz_wake_keyword_reset(xz_wake_keyword_t* kw, int decode_mode) {
+    if (!kw || kw->n_states == 0)
+        return;
+    xz_wake_dp_state_t* dp = kw_dp(kw);
+    for (int s = 0; s < (int)kw->n_states; ++s) {
+        dp[s].score = XZ_NEG_INF;
+        dp[s].prev_min_q8 = XZ_Q8_NEG_INF;
+        dp[s].cur_peak_q8 = XZ_Q8_NEG_INF;
+        dp[s].pref_q8 = 0;
+        dp[s].pref_min_q8 = 0;
+        dp[s].dur = 0;
+        dp[s].gap = 0;
+        dp[s].nb = 0;
+        dp[s].nb_mask = 0;
     }
     if (decode_mode == XZ_WAKE_DECODE_PEAK_STAY) {
-        kw->dp_score[0] = 0.0f;
-        kw->dp_prev_min[0] = 0.0f;
-        kw->dp_cur_peak[0] = 0.0f;
-        kw->dp_start[0] = 0;
-        kw->dp_gap[0] = 0;
+        dp[0].score = 0.0f;
+        dp[0].prev_min_q8 = 0;
+        dp[0].cur_peak_q8 = 0;
+        dp[0].dur = 0;
+        dp[0].gap = 0;
     }
 }
 
@@ -154,11 +248,28 @@ void xz_wake_decoder_init(xz_wake_decoder_t* dec, const xz_wake_decoder_cfg_t* c
     } else {
         xz_wake_decoder_default_cfg(&dec->cfg);
     }
+    dec->owns_keywords = 1;
+#ifndef XZ_WAKE_NO_STDLIB
+    dec->alloc_fn = xz_default_alloc;
+    dec->free_fn = xz_default_free;
+#endif
     dec->last_best_score = XZ_NEG_INF;
     dec->last_best_id = -1;
     dec->last_dur_frames = 0;
     dec->last_active_nb = 0;
     dec->last_worst_token_lp = XZ_NEG_INF;
+}
+
+void xz_wake_decoder_set_allocator(xz_wake_decoder_t* dec, xz_wake_alloc_fn alloc_fn,
+                                   xz_wake_free_fn free_fn, void* ctx) {
+    if (!dec)
+        return;
+    /* Release any previously managed blocks using the old allocator before switching */
+    xz_wake_decoder_deinit(dec);
+    dec->alloc_fn = alloc_fn;
+    dec->free_fn = free_fn;
+    dec->alloc_ctx = ctx;
+    dec->owns_keywords = 1;
 }
 
 void xz_wake_decoder_reset(xz_wake_decoder_t* dec) {
@@ -173,16 +284,183 @@ void xz_wake_decoder_reset(xz_wake_decoder_t* dec) {
     dec->last_dur_frames = 0;
     dec->last_active_nb = 0;
     dec->last_worst_token_lp = XZ_NEG_INF;
-    for (int i = 0; i < dec->num_keywords; ++i) {
-        reset_kw_dp(&dec->keywords[i], dec->cfg.decode_mode);
+    if (dec->keywords) {
+        for (int i = 0; i < dec->num_keywords; ++i) {
+            if (dec->keywords[i]) {
+                xz_wake_keyword_reset(dec->keywords[i], dec->cfg.decode_mode);
+            }
+        }
     }
 }
 
 void xz_wake_decoder_clear_keywords(xz_wake_decoder_t* dec) {
     if (!dec)
         return;
-    dec->num_keywords = 0;
+    if (dec->owns_keywords && dec->keywords) {
+        if (dec->free_fn) {
+            for (int i = 0; i < dec->num_keywords; ++i) {
+                if (dec->keywords[i]) {
+                    dec->free_fn(dec->keywords[i], dec->alloc_ctx);
+                    dec->keywords[i] = NULL;
+                }
+            }
+        }
+        dec->num_keywords = 0;
+    } else {
+        dec->keywords = NULL;
+        dec->num_keywords = 0;
+        dec->keywords_cap = 0;
+    }
     xz_wake_decoder_reset(dec);
+}
+
+void xz_wake_decoder_deinit(xz_wake_decoder_t* dec) {
+    if (!dec)
+        return;
+    xz_wake_decoder_clear_keywords(dec);
+    if (dec->owns_keywords && dec->keywords) {
+        if (dec->free_fn) {
+            dec->free_fn(dec->keywords, dec->alloc_ctx);
+        }
+        dec->keywords = NULL;
+        dec->keywords_cap = 0;
+    }
+}
+
+static int count_total_alts(const xz_wake_decoder_t* dec, const uint16_t* tokens, int n_tokens,
+                            const uint16_t* alt_toks, const uint8_t* alt_cnts, int max_alts) {
+    int total = 0;
+    for (int i = 0; i < n_tokens; ++i) {
+        uint16_t tok = tokens[i];
+        int cnt = 1;
+        if (dec->cfg.enable_fuzzy && alt_toks && alt_cnts && max_alts > 0) {
+            int na = alt_cnts[i];
+            for (int a = 0; a < na && cnt < XZ_WAKE_MAX_ALT_TOKENS; ++a) {
+                uint16_t other = alt_toks[i * max_alts + a];
+                if (other != 0 && other != tok) {
+                    ++cnt;
+                }
+            }
+        }
+        total += cnt;
+    }
+    return total;
+}
+
+size_t xz_wake_keyword_required_bytes(int n_tokens, int total_alts, int decode_mode,
+                                      size_t label_copy_len) {
+    if (n_tokens <= 0 || n_tokens > XZ_WAKE_MAX_KW_TOKENS || total_alts < n_tokens ||
+        total_alts > n_tokens * XZ_WAKE_MAX_ALT_TOKENS) {
+        return 0;
+    }
+    int n_states = states_for_mode(n_tokens, decode_mode);
+    size_t dp_off = xz_align4(sizeof(xz_wake_keyword_t));
+    size_t alt_toks_off = xz_align2(dp_off + (size_t)n_states * sizeof(xz_wake_dp_state_t));
+    size_t alt_offsets_off = alt_toks_off + (size_t)total_alts * sizeof(uint16_t);
+    size_t alt_cnt_off = alt_offsets_off + (size_t)n_tokens;
+    size_t tok_head_off = alt_cnt_off + (size_t)n_tokens;
+    size_t label_off = tok_head_off + (size_t)n_tokens;
+    return xz_align4(label_off + label_copy_len);
+}
+
+xz_wake_keyword_t* xz_wake_keyword_init(const xz_wake_decoder_t* dec, void* buf, size_t buf_size,
+                                        int id, const char* label, int copy_label,
+                                        const uint16_t* tokens, int n_tokens,
+                                        const uint16_t* alt_toks, const uint8_t* alt_cnts,
+                                        int max_alts, float custom_threshold) {
+    if (!dec || !buf || !tokens || n_tokens <= 0 || n_tokens > XZ_WAKE_MAX_KW_TOKENS)
+        return NULL;
+    /* In Multi-Head mode, state 0 restarts whenever lp0 >= s_stay0, capping path-local dp_nb at 1
+     * for single-token keywords. Reject impossible N=1 registrations when effective min_nb > 1. */
+    if (dec->cfg.decode_mode == XZ_WAKE_DECODE_MULTI_HEAD && n_tokens == 1) {
+        int eff_min_nb = (dec->cfg.min_nb >= 0) ? dec->cfg.min_nb : 2;
+        if (eff_min_nb > 1)
+            return NULL;
+    }
+
+    int total_alts = count_total_alts(dec, tokens, n_tokens, alt_toks, alt_cnts, max_alts);
+    size_t label_bytes = (copy_label && label) ? (xz_cstr_len(label) + 1u) : 0u;
+    size_t req = xz_wake_keyword_required_bytes(n_tokens, total_alts, dec->cfg.decode_mode,
+                                                label_bytes);
+    if (req == 0 || buf_size < req)
+        return NULL;
+
+    memset(buf, 0, req);
+    xz_wake_keyword_t* kw = (xz_wake_keyword_t*)buf;
+    int n_states = states_for_mode(n_tokens, dec->cfg.decode_mode);
+
+    size_t dp_off = xz_align4(sizeof(xz_wake_keyword_t));
+    size_t alt_toks_off = xz_align2(dp_off + (size_t)n_states * sizeof(xz_wake_dp_state_t));
+    size_t alt_offsets_off = alt_toks_off + (size_t)total_alts * sizeof(uint16_t);
+    size_t alt_cnt_off = alt_offsets_off + (size_t)n_tokens;
+    size_t tok_head_off = alt_cnt_off + (size_t)n_tokens;
+    size_t label_off = tok_head_off + (size_t)n_tokens;
+
+    kw->id = id;
+    kw->custom_threshold = custom_threshold;
+    kw->sensitivity_offset = 0.0f;
+    kw->n_tokens = (uint8_t)n_tokens;
+    kw->n_states = (uint8_t)n_states;
+    kw->total_alts = (uint8_t)total_alts;
+    kw->enabled = 1;
+    kw->flags = 0;
+    kw->label_len = (uint16_t)label_bytes;
+    kw->dp_off = (uint16_t)dp_off;
+    kw->alt_toks_off = (uint16_t)alt_toks_off;
+    kw->alt_offsets_off = (uint16_t)alt_offsets_off;
+    kw->alt_cnt_off = (uint16_t)alt_cnt_off;
+    kw->tok_head_off = (uint16_t)tok_head_off;
+    kw->label_off = (uint16_t)label_off;
+
+    if (copy_label && label && label_bytes > 0) {
+        char* dst_lbl = (char*)((uint8_t*)kw + kw->label_off);
+        memcpy(dst_lbl, label, label_bytes);
+        kw->label = dst_lbl;
+    } else {
+        kw->label = label ? label : "";
+    }
+
+    uint16_t* dst_toks = kw_alt_toks_mut(kw);
+    uint8_t* dst_offs = kw_alt_offsets_mut(kw);
+    uint8_t* dst_cnts = kw_alt_cnt_mut(kw);
+
+    int cursor = 0;
+    for (int i = 0; i < n_tokens; ++i) {
+        uint16_t tok = tokens[i];
+        dst_offs[i] = (uint8_t)cursor;
+        dst_toks[cursor++] = tok;
+        int cnt = 1;
+        if (dec->cfg.enable_fuzzy && alt_toks && alt_cnts && max_alts > 0) {
+            int na = alt_cnts[i];
+            for (int a = 0; a < na && cnt < XZ_WAKE_MAX_ALT_TOKENS; ++a) {
+                uint16_t other = alt_toks[i * max_alts + a];
+                if (other != 0 && other != tok) {
+                    dst_toks[cursor++] = other;
+                    ++cnt;
+                }
+            }
+        }
+        dst_cnts[i] = (uint8_t)cnt;
+    }
+
+    refresh_single_keyword_heads(dec, kw);
+    xz_wake_keyword_reset(kw, dec->cfg.decode_mode);
+    return kw;
+}
+
+int xz_wake_decoder_set_keywords(xz_wake_decoder_t* dec, xz_wake_keyword_t** keywords,
+                                 int num_keywords) {
+    if (!dec || num_keywords < 0 || (num_keywords > 0 && !keywords))
+        return -1;
+    if (dec->owns_keywords) {
+        xz_wake_decoder_deinit(dec);
+    }
+    dec->keywords = keywords;
+    dec->num_keywords = num_keywords;
+    dec->keywords_cap = num_keywords;
+    dec->owns_keywords = 0;
+    refresh_keyword_heads(dec);
+    return 0;
 }
 
 int xz_wake_decoder_add_keyword_u16(xz_wake_decoder_t* dec, int id, const char* label,
@@ -190,52 +468,52 @@ int xz_wake_decoder_add_keyword_u16(xz_wake_decoder_t* dec, int id, const char* 
                                     const uint8_t* alt_cnts, int max_alts, float custom_threshold) {
     if (!dec || !tokens || n_tokens <= 0 || n_tokens > XZ_WAKE_MAX_KW_TOKENS)
         return -1;
-    if (dec->num_keywords >= XZ_WAKE_MAX_KEYWORDS)
+    if (!dec->owns_keywords || !dec->alloc_fn)
         return -1;
-    /* In Multi-Head mode, state 0 restarts whenever lp0 >= s_stay0, capping path-local dp_nb at 1
-     * for single-token keywords. Reject impossible N=1 registrations when effective min_nb > 1. */
     if (dec->cfg.decode_mode == XZ_WAKE_DECODE_MULTI_HEAD && n_tokens == 1) {
         int eff_min_nb = (dec->cfg.min_nb >= 0) ? dec->cfg.min_nb : 2;
         if (eff_min_nb > 1)
             return -1;
     }
 
-    int idx = dec->num_keywords++;
-    xz_wake_keyword_t* kw = &dec->keywords[idx];
-    memset(kw, 0, sizeof(*kw));
-    kw->id = id;
-    kw->n_tokens = n_tokens;
-    kw->custom_threshold = custom_threshold;
-    kw->sensitivity_offset = 0.0f;
-    kw->enabled = 1;
-    if (label) {
-        strncpy(kw->label, label, sizeof(kw->label) - 1);
-    }
-
-    uint8_t mask = 0;
-    for (int i = 0; i < n_tokens; ++i) {
-        uint16_t tok = tokens[i];
-        kw->alt_tok[i][0] = tok;
-        kw->alt_pen[i][0] = 0.0f;
-        kw->alt_cnt[i] = 1;
-
-        if (dec->cfg.enable_fuzzy && alt_toks && alt_cnts && max_alts > 0) {
-            int na = alt_cnts[i];
-            for (int a = 0; a < na && kw->alt_cnt[i] < XZ_WAKE_MAX_ALT_TOKENS; ++a) {
-                uint16_t other = alt_toks[i * max_alts + a];
-                if (other != 0 && other != tok) {
-                    int c = kw->alt_cnt[i]++;
-                    kw->alt_tok[i][c] = other;
-                    kw->alt_pen[i][c] = dec->cfg.fuzzy_penalty;
-                }
-            }
+    if (dec->num_keywords >= dec->keywords_cap) {
+        int new_cap = (dec->keywords_cap > 0) ? (dec->keywords_cap * 2) : 8;
+        xz_wake_keyword_t** new_arr = (xz_wake_keyword_t**)dec->alloc_fn(
+            (size_t)new_cap * sizeof(xz_wake_keyword_t*), dec->alloc_ctx);
+        if (!new_arr)
+            return -1;
+        if (dec->keywords && dec->num_keywords > 0) {
+            memcpy(new_arr, dec->keywords, (size_t)dec->num_keywords * sizeof(xz_wake_keyword_t*));
         }
-        uint8_t h = (dec->num_heads > 0) ? resolve_token_head(dec, tok) : 0;
-        kw->tok_head[i] = h;
-        mask |= (uint8_t)(1u << h);
+        if (dec->keywords && dec->free_fn) {
+            dec->free_fn(dec->keywords, dec->alloc_ctx);
+        }
+        dec->keywords = new_arr;
+        dec->keywords_cap = new_cap;
     }
-    kw->head_mask = mask ? mask : 1u;
-    reset_kw_dp(kw, dec->cfg.decode_mode);
+
+    int total_alts = count_total_alts(dec, tokens, n_tokens, alt_toks, alt_cnts, max_alts);
+    size_t label_bytes = label ? (xz_cstr_len(label) + 1u) : 0u;
+    size_t req = xz_wake_keyword_required_bytes(n_tokens, total_alts, dec->cfg.decode_mode,
+                                                label_bytes);
+    if (req == 0)
+        return -1;
+
+    void* buf = dec->alloc_fn(req, dec->alloc_ctx);
+    if (!buf)
+        return -1;
+
+    xz_wake_keyword_t* kw =
+        xz_wake_keyword_init(dec, buf, req, id, label, 1, tokens, n_tokens, alt_toks, alt_cnts,
+                             max_alts, custom_threshold);
+    if (!kw) {
+        if (dec->free_fn)
+            dec->free_fn(buf, dec->alloc_ctx);
+        return -1;
+    }
+
+    int idx = dec->num_keywords++;
+    dec->keywords[idx] = kw;
     return idx;
 }
 
@@ -249,6 +527,25 @@ int xz_wake_decoder_add_keyword(xz_wake_decoder_t* dec, int id, const char* labe
     }
     return xz_wake_decoder_add_keyword_u16(dec, id, label, tmp, n_tokens, NULL, NULL, 0,
                                            custom_threshold);
+}
+
+int xz_wake_decoder_remove_keyword(xz_wake_decoder_t* dec, int id) {
+    if (!dec || !dec->owns_keywords || !dec->keywords)
+        return -1;
+    for (int i = 0; i < dec->num_keywords; ++i) {
+        if (dec->keywords[i] && dec->keywords[i]->id == id) {
+            if (dec->free_fn) {
+                dec->free_fn(dec->keywords[i], dec->alloc_ctx);
+            }
+            for (int j = i + 1; j < dec->num_keywords; ++j) {
+                dec->keywords[j - 1] = dec->keywords[j];
+            }
+            dec->num_keywords--;
+            dec->keywords[dec->num_keywords] = NULL;
+            return 0;
+        }
+    }
+    return -1;
 }
 
 void xz_wake_decoder_set_sensitivity_offset(xz_wake_decoder_t* dec, float offset) {
@@ -286,11 +583,11 @@ void xz_wake_decoder_set_language_mode(xz_wake_decoder_t* dec, int language_mode
 }
 
 int xz_wake_decoder_set_keyword_threshold(xz_wake_decoder_t* dec, int id, float custom_threshold) {
-    if (!dec)
+    if (!dec || !dec->keywords)
         return -1;
     for (int i = 0; i < dec->num_keywords; ++i) {
-        if (dec->keywords[i].id == id) {
-            dec->keywords[i].custom_threshold = custom_threshold;
+        if (dec->keywords[i] && dec->keywords[i]->id == id) {
+            dec->keywords[i]->custom_threshold = custom_threshold;
             return 0;
         }
     }
@@ -298,11 +595,11 @@ int xz_wake_decoder_set_keyword_threshold(xz_wake_decoder_t* dec, int id, float 
 }
 
 int xz_wake_decoder_set_keyword_sensitivity(xz_wake_decoder_t* dec, int id, float offset) {
-    if (!dec)
+    if (!dec || !dec->keywords)
         return -1;
     for (int i = 0; i < dec->num_keywords; ++i) {
-        if (dec->keywords[i].id == id) {
-            dec->keywords[i].sensitivity_offset = offset;
+        if (dec->keywords[i] && dec->keywords[i]->id == id) {
+            dec->keywords[i]->sensitivity_offset = offset;
             return 0;
         }
     }
@@ -310,13 +607,13 @@ int xz_wake_decoder_set_keyword_sensitivity(xz_wake_decoder_t* dec, int id, floa
 }
 
 int xz_wake_decoder_set_keyword_enabled(xz_wake_decoder_t* dec, int id, int enabled) {
-    if (!dec)
+    if (!dec || !dec->keywords)
         return -1;
     for (int i = 0; i < dec->num_keywords; ++i) {
-        if (dec->keywords[i].id == id) {
-            dec->keywords[i].enabled = enabled ? 1 : 0;
-            if (!dec->keywords[i].enabled) {
-                reset_kw_dp(&dec->keywords[i], dec->cfg.decode_mode);
+        if (dec->keywords[i] && dec->keywords[i]->id == id) {
+            dec->keywords[i]->enabled = enabled ? 1 : 0;
+            if (!dec->keywords[i]->enabled) {
+                xz_wake_keyword_reset(dec->keywords[i], dec->cfg.decode_mode);
             }
             return 0;
         }
@@ -324,14 +621,17 @@ int xz_wake_decoder_set_keyword_enabled(xz_wake_decoder_t* dec, int id, int enab
     return -1;
 }
 
-static inline float eval_kw_token_lp(const xz_wake_keyword_t* kw, int tok_pos,
-                                     const float* log_probs, int vocab_size) {
+static inline float eval_kw_token_lp(const xz_wake_decoder_t* dec, const xz_wake_keyword_t* kw,
+                                     int tok_pos, const float* log_probs, int vocab_size) {
     float best = XZ_NEG_INF;
-    int cnt = kw->alt_cnt[tok_pos];
+    const uint16_t* toks = kw_alt_toks(kw);
+    const int off = (int)kw_alt_offsets(kw)[tok_pos];
+    const int cnt = (int)kw_alt_cnt(kw)[tok_pos];
+    const float fpen = dec->cfg.fuzzy_penalty;
     for (int a = 0; a < cnt; ++a) {
-        int tid = kw->alt_tok[tok_pos][a];
+        int tid = toks[off + a];
         if (tid < vocab_size) {
-            float v = log_probs[tid] + kw->alt_pen[tok_pos][a];
+            float v = log_probs[tid] + ((a == 0) ? 0.0f : fpen);
             if (v > best)
                 best = v;
         }
@@ -390,10 +690,11 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
     const int global_min_nb = (dec->cfg.min_nb >= 0) ? dec->cfg.min_nb : 2;
 
     uint8_t needed_mask = forced_mask;
-    if (needed_mask == 0) {
+    if (needed_mask == 0 && dec->keywords) {
         for (int k = 0; k < dec->num_keywords; ++k) {
-            if (dec->keywords[k].enabled && dec->keywords[k].n_tokens > 0) {
-                needed_mask |= dec->keywords[k].head_mask;
+            const xz_wake_keyword_t* kw = dec->keywords[k];
+            if (kw && kw->enabled && kw->n_tokens > 0) {
+                needed_mask |= kw->head_mask;
             }
         }
     }
@@ -462,8 +763,6 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
         }
     }
 
-    /* Bias-invariant cross-head suppression using each head's independent non-blank probability
-     * (1 - exp(indep_blk_lp)), immune to blank-bias drift across independently trained heads. */
     if (cross_alpha > 0.0f && n_heads >= 2) {
         for (int h = 0; h < n_heads; ++h) {
             if (!(needed_mask & (1u << h)))
@@ -496,20 +795,24 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
     int best_nb = 0;
     float best_worst = XZ_NEG_INF;
 
-    for (int k = 0; k < dec->num_keywords; ++k) {
-        xz_wake_keyword_t* kw = &dec->keywords[k];
-        const int N = kw->n_tokens;
-        if (!kw->enabled || N < 1)
+    xz_wake_dp_state_t* next = dec->scratch_next;
+
+    for (int k = 0; dec->keywords && k < dec->num_keywords; ++k) {
+        xz_wake_keyword_t* kw = dec->keywords[k];
+        if (!kw || !kw->enabled || kw->n_tokens < 1 || kw->n_states < (uint8_t)(2 * kw->n_tokens - 1))
             continue;
         if (forced_mask != 0 && (kw->head_mask & ~forced_mask) != 0)
             continue;
 
+        const int N = (int)kw->n_tokens;
         const int S = 2 * N - 1;
+        const uint8_t* tok_head = kw_tok_head(kw);
+        xz_wake_dp_state_t* dp = kw_dp(kw);
+
         const int n_used_heads = count_bits_u8(kw->head_mask);
         const int is_mixed = (n_used_heads >= 2);
-        const xz_wake_head_desc_t* primary_hd = &dec->heads[kw->tok_head[0]];
+        const xz_wake_head_desc_t* primary_hd = &dec->heads[tok_head[0]];
 
-        /* Span and duration bounds derived from referenced head descriptor(s) */
         int max_dur;
         if (!is_mixed) {
             int mul = primary_hd->max_dur_mul ? primary_hd->max_dur_mul : 9;
@@ -524,7 +827,6 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
                 max_dur = 56;
         }
 
-        /* Activity, duration, and prefix support requirements */
         int eff_min_nb = global_min_nb;
         if (!is_mixed && primary_hd->granularity == XZ_WAKE_GRAN_PHONEME && N >= 5 &&
             global_min_nb > 0 && (int)primary_hd->min_nb > eff_min_nb) {
@@ -537,7 +839,7 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
         if (!is_mixed && primary_hd->granularity == XZ_WAKE_GRAN_SYLLABLE && N >= 3) {
             min_dur = 2 * N - 1;
         } else if (!is_mixed && primary_hd->granularity == XZ_WAKE_GRAN_PHONEME && N >= 6) {
-            min_dur = (7 * N) / 4; /* 1.75 * N: N=6->10 (400ms), N=7->12, N=8->14 (560ms) */
+            min_dur = (7 * N) / 4;
         }
         if (min_dur > max_dur)
             min_dur = max_dur;
@@ -547,148 +849,140 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
                 ? 2
                 : 0;
 
-        float* ns = dec->scratch_next_score;
-        float* npm = dec->scratch_next_prev_min;
-        float* ncp = dec->scratch_next_cur_peak;
-        float* npref = dec->scratch_next_pref;
-        float* npref_min = dec->scratch_next_pref_min;
-        int32_t* ndur = dec->scratch_next_start;
-        int16_t* ngap = dec->scratch_next_gap;
-        uint8_t* nnb = dec->scratch_next_nb;
-        uint8_t* nnbm = dec->scratch_next_nb_mask;
-
         for (int s = 0; s < S; ++s) {
-            ns[s] = XZ_NEG_INF;
-            npm[s] = XZ_NEG_INF;
-            ncp[s] = XZ_NEG_INF;
-            npref[s] = 0.0f;
-            npref_min[s] = 0.0f;
-            ndur[s] = 0;
-            ngap[s] = 0;
-            nnb[s] = 0;
-            nnbm[s] = 0;
+            next[s].score = XZ_NEG_INF;
+            next[s].prev_min_q8 = XZ_Q8_NEG_INF;
+            next[s].cur_peak_q8 = XZ_Q8_NEG_INF;
+            next[s].pref_q8 = 0;
+            next[s].pref_min_q8 = 0;
+            next[s].dur = 0;
+            next[s].gap = 0;
+            next[s].nb = 0;
+            next[s].nb_mask = 0;
         }
 
         /* State 0: token 0 (free start or stay) */
-        uint8_t h0_tok = kw->tok_head[0];
+        uint8_t h0_tok = tok_head[0];
         uint8_t nb0_inc = head_is_nb[h0_tok];
         uint8_t nbm0_inc = nb0_inc ? (uint8_t)(1u << h0_tok) : 0u;
-        float raw0 = eval_kw_token_lp(kw, 0, log_probs, vocab_size) + head_boost[h0_tok];
+        float raw0 = eval_kw_token_lp(dec, kw, 0, log_probs, vocab_size) + head_boost[h0_tok];
         if (raw0 > 0.0f)
             raw0 = 0.0f;
+        int16_t raw0_q8 = xz_f2q8(raw0);
         float lp0 = raw0 + head_cross_pen[h0_tok];
-        float s_stay0 = (kw->dp_score[0] > XZ_NEG_INF * 0.5f && kw->dp_start[0] < max_dur)
-                            ? (kw->dp_score[0] + lp0)
+        float s_stay0 = (dp[0].score > XZ_NEG_INF * 0.5f && (int)dp[0].dur < max_dur)
+                            ? (dp[0].score + lp0)
                             : XZ_NEG_INF;
         if (lp0 >= s_stay0) {
-            ns[0] = lp0;
-            ncp[0] = raw0;
-            npm[0] = 0.0f;
-            npref[0] = 0.0f;
-            npref_min[0] = 0.0f;
-            ndur[0] = 1;
-            ngap[0] = 0;
-            nnb[0] = nb0_inc;
-            nnbm[0] = nbm0_inc;
+            next[0].score = lp0;
+            next[0].cur_peak_q8 = raw0_q8;
+            next[0].prev_min_q8 = 0;
+            next[0].pref_q8 = 0;
+            next[0].pref_min_q8 = 0;
+            next[0].dur = 1;
+            next[0].gap = 0;
+            next[0].nb = nb0_inc;
+            next[0].nb_mask = nbm0_inc;
         } else {
-            ns[0] = s_stay0;
-            ncp[0] = (raw0 > kw->dp_cur_peak[0]) ? raw0 : kw->dp_cur_peak[0];
-            npm[0] = 0.0f;
-            npref[0] = 0.0f;
-            npref_min[0] = 0.0f;
-            ndur[0] = kw->dp_start[0] + 1;
-            ngap[0] = 0;
-            uint8_t cnb = kw->dp_nb[0];
-            nnb[0] = (cnb < 255) ? (uint8_t)(cnb + nb0_inc) : 255;
-            nnbm[0] = (uint8_t)(kw->dp_nb_mask[0] | nbm0_inc);
+            next[0].score = s_stay0;
+            next[0].cur_peak_q8 = (raw0_q8 > dp[0].cur_peak_q8) ? raw0_q8 : dp[0].cur_peak_q8;
+            next[0].prev_min_q8 = 0;
+            next[0].pref_q8 = 0;
+            next[0].pref_min_q8 = 0;
+            next[0].dur = (uint8_t)(dp[0].dur + 1u);
+            next[0].gap = 0;
+            uint8_t cnb = dp[0].nb;
+            next[0].nb = (cnb < 255) ? (uint8_t)(cnb + nb0_inc) : 255;
+            next[0].nb_mask = (uint8_t)(dp[0].nb_mask | nbm0_inc);
         }
 
         for (int i = 0; i < N; ++i) {
             if (i > 0) {
                 int s = 2 * i;
-                uint8_t hi_tok = kw->tok_head[i];
+                uint8_t hi_tok = tok_head[i];
                 uint8_t nbi_inc = head_is_nb[hi_tok];
                 uint8_t nbmi_inc = nbi_inc ? (uint8_t)(1u << hi_tok) : 0u;
-                float rawi = eval_kw_token_lp(kw, i, log_probs, vocab_size) + head_boost[hi_tok];
+                float rawi =
+                    eval_kw_token_lp(dec, kw, i, log_probs, vocab_size) + head_boost[hi_tok];
                 if (rawi > 0.0f)
                     rawi = 0.0f;
+                int16_t rawi_q8 = xz_f2q8(rawi);
                 float lpi = rawi + head_cross_pen[hi_tok];
-                float bs = XZ_NEG_INF, bcp = XZ_NEG_INF, bpm = XZ_NEG_INF, bpref = 0.0f,
-                      bpref_min = 0.0f;
-                int32_t bd = 0;
-                uint8_t bnb = 0, bnbm = 0;
+                float bs = XZ_NEG_INF;
+                int16_t bcp = XZ_Q8_NEG_INF, bpm = XZ_Q8_NEG_INF, bpref = 0, bpref_min = 0;
+                uint8_t bd = 0, bnb = 0, bnbm = 0;
 
-                if (kw->dp_score[s] > XZ_NEG_INF * 0.5f && kw->dp_start[s] < max_dur) {
-                    float cand = kw->dp_score[s] + lpi;
+                if (dp[s].score > XZ_NEG_INF * 0.5f && (int)dp[s].dur < max_dur) {
+                    float cand = dp[s].score + lpi;
                     if (cand > bs) {
                         bs = cand;
-                        bd = kw->dp_start[s] + 1;
-                        bcp = (rawi > kw->dp_cur_peak[s]) ? rawi : kw->dp_cur_peak[s];
-                        bpm = kw->dp_prev_min[s];
-                        bpref = kw->dp_pref[s];
-                        bpref_min = kw->dp_pref_min[s];
-                        uint8_t cnb = kw->dp_nb[s];
+                        bd = (uint8_t)(dp[s].dur + 1u);
+                        bcp = (rawi_q8 > dp[s].cur_peak_q8) ? rawi_q8 : dp[s].cur_peak_q8;
+                        bpm = dp[s].prev_min_q8;
+                        bpref = dp[s].pref_q8;
+                        bpref_min = dp[s].pref_min_q8;
+                        uint8_t cnb = dp[s].nb;
                         bnb = (cnb < 255) ? (uint8_t)(cnb + nbi_inc) : 255;
-                        bnbm = (uint8_t)(kw->dp_nb_mask[s] | nbmi_inc);
+                        bnbm = (uint8_t)(dp[s].nb_mask | nbmi_inc);
                     }
                 }
-                if (kw->dp_score[s - 1] > XZ_NEG_INF * 0.5f && kw->dp_start[s - 1] < max_dur) {
-                    float cand = kw->dp_score[s - 1] + lpi;
+                if (dp[s - 1].score > XZ_NEG_INF * 0.5f && (int)dp[s - 1].dur < max_dur) {
+                    float cand = dp[s - 1].score + lpi;
                     if (cand > bs) {
                         bs = cand;
-                        bd = kw->dp_start[s - 1] + 1;
-                        bcp = rawi;
-                        bpm = kw->dp_prev_min[s - 1];
-                        bpref = kw->dp_pref[s - 1];
-                        bpref_min = kw->dp_pref_min[s - 1];
-                        uint8_t cnb = kw->dp_nb[s - 1];
+                        bd = (uint8_t)(dp[s - 1].dur + 1u);
+                        bcp = rawi_q8;
+                        bpm = dp[s - 1].prev_min_q8;
+                        bpref = dp[s - 1].pref_q8;
+                        bpref_min = dp[s - 1].pref_min_q8;
+                        uint8_t cnb = dp[s - 1].nb;
                         bnb = (cnb < 255) ? (uint8_t)(cnb + nbi_inc) : 255;
-                        bnbm = (uint8_t)(kw->dp_nb_mask[s - 1] | nbmi_inc);
+                        bnbm = (uint8_t)(dp[s - 1].nb_mask | nbmi_inc);
                     }
                 }
-                if (kw->alt_tok[i][0] != kw->alt_tok[i - 1][0] &&
-                    kw->dp_score[s - 2] > XZ_NEG_INF * 0.5f && kw->dp_start[s - 2] < max_dur) {
-                    float cand = kw->dp_score[s - 2] + lpi;
+                if (kw_primary_tok(kw, i) != kw_primary_tok(kw, i - 1) &&
+                    dp[s - 2].score > XZ_NEG_INF * 0.5f && (int)dp[s - 2].dur < max_dur) {
+                    float cand = dp[s - 2].score + lpi;
                     if (cand > bs) {
                         bs = cand;
-                        bd = kw->dp_start[s - 2] + 1;
-                        bcp = rawi;
-                        bpm = (kw->dp_cur_peak[s - 2] < kw->dp_prev_min[s - 2])
-                                  ? kw->dp_cur_peak[s - 2]
-                                  : kw->dp_prev_min[s - 2];
-                        bpref =
-                            kw->dp_pref[s - 2] + ((i - 1 < pref_k) ? kw->dp_cur_peak[s - 2] : 0.0f);
-                        bpref_min =
-                            (i - 1 < pref_k)
-                                ? ((i - 1 == 0) ? kw->dp_cur_peak[s - 2]
-                                                : ((kw->dp_cur_peak[s - 2] < kw->dp_pref_min[s - 2])
-                                                       ? kw->dp_cur_peak[s - 2]
-                                                       : kw->dp_pref_min[s - 2]))
-                                : kw->dp_pref_min[s - 2];
-                        uint8_t cnb = kw->dp_nb[s - 2];
+                        bd = (uint8_t)(dp[s - 2].dur + 1u);
+                        bcp = rawi_q8;
+                        int16_t prev_cp = dp[s - 2].cur_peak_q8;
+                        bpm = (prev_cp < dp[s - 2].prev_min_q8) ? prev_cp : dp[s - 2].prev_min_q8;
+                        if (i - 1 < pref_k) {
+                            int32_t sum_q8 = (int32_t)dp[s - 2].pref_q8 + (int32_t)prev_cp;
+                            bpref = (sum_q8 <= -32640) ? XZ_Q8_NEG_INF : (int16_t)sum_q8;
+                            bpref_min = (i - 1 == 0) ? prev_cp
+                                                     : ((prev_cp < dp[s - 2].pref_min_q8)
+                                                            ? prev_cp
+                                                            : dp[s - 2].pref_min_q8);
+                        } else {
+                            bpref = dp[s - 2].pref_q8;
+                            bpref_min = dp[s - 2].pref_min_q8;
+                        }
+                        uint8_t cnb = dp[s - 2].nb;
                         bnb = (cnb < 255) ? (uint8_t)(cnb + nbi_inc) : 255;
-                        bnbm = (uint8_t)(kw->dp_nb_mask[s - 2] | nbmi_inc);
+                        bnbm = (uint8_t)(dp[s - 2].nb_mask | nbmi_inc);
                     }
                 }
-                ns[s] = bs;
-                ncp[s] = bcp;
-                npm[s] = bpm;
-                npref[s] = bpref;
-                npref_min[s] = bpref_min;
-                ndur[s] = bd;
-                ngap[s] = 0;
-                nnb[s] = bnb;
-                nnbm[s] = bnbm;
+                next[s].score = bs;
+                next[s].cur_peak_q8 = bcp;
+                next[s].prev_min_q8 = bpm;
+                next[s].pref_q8 = bpref;
+                next[s].pref_min_q8 = bpref_min;
+                next[s].dur = bd;
+                next[s].gap = 0;
+                next[s].nb = bnb;
+                next[s].nb_mask = bnbm;
             }
             if (i < N - 1) {
                 int sb = 2 * i + 1;
-                float bs = XZ_NEG_INF, bpm = XZ_NEG_INF, bpref = 0.0f, bpref_min = 0.0f;
-                int32_t bd = 0;
-                int16_t bg = 0;
-                uint8_t bnb = 0, bnbm = 0;
+                float bs = XZ_NEG_INF;
+                int16_t bpm = XZ_Q8_NEG_INF, bpref = 0, bpref_min = 0;
+                uint8_t bd = 0, bg = 0, bnb = 0, bnbm = 0;
 
-                uint8_t h0 = kw->tok_head[i];
-                uint8_t h1 = kw->tok_head[i + 1];
+                uint8_t h0 = tok_head[i];
+                uint8_t h1 = tok_head[i + 1];
                 float step_blk;
                 int step_gap_lim;
                 uint8_t nbb_inc, nbmb_inc;
@@ -708,88 +1002,82 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
                                          (head_is_nb[h1] ? (1u << h1) : 0u));
                 }
 
-                if (kw->dp_score[sb] > XZ_NEG_INF * 0.5f && kw->dp_gap[sb] < step_gap_lim &&
-                    kw->dp_start[sb] < max_dur) {
-                    float cand = kw->dp_score[sb] + step_blk;
+                if (dp[sb].score > XZ_NEG_INF * 0.5f && (int)dp[sb].gap < step_gap_lim &&
+                    (int)dp[sb].dur < max_dur) {
+                    float cand = dp[sb].score + step_blk;
                     if (cand > bs) {
                         bs = cand;
-                        bd = kw->dp_start[sb] + 1;
-                        bg = kw->dp_gap[sb] + 1;
-                        bpm = kw->dp_prev_min[sb];
-                        bpref = kw->dp_pref[sb];
-                        bpref_min = kw->dp_pref_min[sb];
-                        uint8_t cnb = kw->dp_nb[sb];
+                        bd = (uint8_t)(dp[sb].dur + 1u);
+                        bg = (uint8_t)(dp[sb].gap + 1u);
+                        bpm = dp[sb].prev_min_q8;
+                        bpref = dp[sb].pref_q8;
+                        bpref_min = dp[sb].pref_min_q8;
+                        uint8_t cnb = dp[sb].nb;
                         bnb = (cnb < 255) ? (uint8_t)(cnb + nbb_inc) : 255;
-                        bnbm = (uint8_t)(kw->dp_nb_mask[sb] | nbmb_inc);
+                        bnbm = (uint8_t)(dp[sb].nb_mask | nbmb_inc);
                     }
                 }
-                if (kw->dp_score[sb - 1] > XZ_NEG_INF * 0.5f && kw->dp_start[sb - 1] < max_dur) {
-                    float cand = kw->dp_score[sb - 1] + step_blk;
+                if (dp[sb - 1].score > XZ_NEG_INF * 0.5f && (int)dp[sb - 1].dur < max_dur) {
+                    float cand = dp[sb - 1].score + step_blk;
                     if (cand > bs) {
                         bs = cand;
-                        bd = kw->dp_start[sb - 1] + 1;
+                        bd = (uint8_t)(dp[sb - 1].dur + 1u);
                         bg = 1;
-                        bpm = (kw->dp_cur_peak[sb - 1] < kw->dp_prev_min[sb - 1])
-                                  ? kw->dp_cur_peak[sb - 1]
-                                  : kw->dp_prev_min[sb - 1];
-                        bpref =
-                            kw->dp_pref[sb - 1] + ((i < pref_k) ? kw->dp_cur_peak[sb - 1] : 0.0f);
-                        bpref_min =
-                            (i < pref_k)
-                                ? ((i == 0) ? kw->dp_cur_peak[sb - 1]
-                                            : ((kw->dp_cur_peak[sb - 1] < kw->dp_pref_min[sb - 1])
-                                                   ? kw->dp_cur_peak[sb - 1]
-                                                   : kw->dp_pref_min[sb - 1]))
-                                : kw->dp_pref_min[sb - 1];
-                        uint8_t cnb = kw->dp_nb[sb - 1];
+                        int16_t prev_cp = dp[sb - 1].cur_peak_q8;
+                        bpm = (prev_cp < dp[sb - 1].prev_min_q8) ? prev_cp : dp[sb - 1].prev_min_q8;
+                        if (i < pref_k) {
+                            int32_t sum_q8 = (int32_t)dp[sb - 1].pref_q8 + (int32_t)prev_cp;
+                            bpref = (sum_q8 <= -32640) ? XZ_Q8_NEG_INF : (int16_t)sum_q8;
+                            bpref_min = (i == 0) ? prev_cp
+                                                 : ((prev_cp < dp[sb - 1].pref_min_q8)
+                                                        ? prev_cp
+                                                        : dp[sb - 1].pref_min_q8);
+                        } else {
+                            bpref = dp[sb - 1].pref_q8;
+                            bpref_min = dp[sb - 1].pref_min_q8;
+                        }
+                        uint8_t cnb = dp[sb - 1].nb;
                         bnb = (cnb < 255) ? (uint8_t)(cnb + nbb_inc) : 255;
-                        bnbm = (uint8_t)(kw->dp_nb_mask[sb - 1] | nbmb_inc);
+                        bnbm = (uint8_t)(dp[sb - 1].nb_mask | nbmb_inc);
                     }
                 }
-                ns[sb] = bs;
-                npm[sb] = bpm;
-                npref[sb] = bpref;
-                npref_min[sb] = bpref_min;
-                ndur[sb] = bd;
-                ngap[sb] = bg;
-                nnb[sb] = bnb;
-                nnbm[sb] = bnbm;
+                next[sb].score = bs;
+                next[sb].prev_min_q8 = bpm;
+                next[sb].pref_q8 = bpref;
+                next[sb].pref_min_q8 = bpref_min;
+                next[sb].dur = bd;
+                next[sb].gap = bg;
+                next[sb].nb = bnb;
+                next[sb].nb_mask = bnbm;
             }
         }
 
-        memcpy(kw->dp_score, ns, (size_t)S * sizeof(float));
-        memcpy(kw->dp_prev_min, npm, (size_t)S * sizeof(float));
-        memcpy(kw->dp_cur_peak, ncp, (size_t)S * sizeof(float));
-        memcpy(kw->dp_pref, npref, (size_t)S * sizeof(float));
-        memcpy(kw->dp_pref_min, npref_min, (size_t)S * sizeof(float));
-        memcpy(kw->dp_start, ndur, (size_t)S * sizeof(int32_t));
-        memcpy(kw->dp_gap, ngap, (size_t)S * sizeof(int16_t));
-        memcpy(kw->dp_nb, nnb, (size_t)S * sizeof(uint8_t));
-        memcpy(kw->dp_nb_mask, nnbm, (size_t)S * sizeof(uint8_t));
+        memcpy(dp, next, (size_t)S * sizeof(xz_wake_dp_state_t));
 
         int fend = S - 1;
-        int active_nb = (int)kw->dp_nb[fend];
+        int active_nb = (int)dp[fend].nb;
         int nb_ok = (active_nb >= eff_min_nb);
         if (is_mixed && dec->cfg.mixed_require_all_heads && global_min_nb > 0) {
-            if ((kw->dp_nb_mask[fend] & kw->head_mask) != kw->head_mask) {
+            if ((dp[fend].nb_mask & kw->head_mask) != kw->head_mask) {
                 nb_ok = 0;
             }
         }
         int pref_ok = 1;
         if (pref_k > 0) {
             if (dec->cfg.en_prefix_min_avg > -90.0f &&
-                kw->dp_pref[fend] < dec->cfg.en_prefix_min_avg * (float)pref_k) {
+                xz_q82f(dp[fend].pref_q8) < dec->cfg.en_prefix_min_avg * (float)pref_k) {
                 pref_ok = 0;
             }
             if (dec->cfg.en_prefix_min_tok > -90.0f &&
-                kw->dp_pref_min[fend] < dec->cfg.en_prefix_min_tok) {
+                xz_q82f(dp[fend].pref_min_q8) < dec->cfg.en_prefix_min_tok) {
                 pref_ok = 0;
             }
         }
-        if (kw->dp_score[fend] > XZ_NEG_INF * 0.5f && kw->dp_start[fend] >= min_dur && nb_ok &&
+        if (dp[fend].score > XZ_NEG_INF * 0.5f && (int)dp[fend].dur >= min_dur && nb_ok &&
             pref_ok) {
-            float worst = (kw->dp_cur_peak[fend] < kw->dp_prev_min[fend]) ? kw->dp_cur_peak[fend]
-                                                                          : kw->dp_prev_min[fend];
+            int16_t worst_q8 = (dp[fend].cur_peak_q8 < dp[fend].prev_min_q8) ? dp[fend].cur_peak_q8
+                                                                             : dp[fend].prev_min_q8;
+            float worst = xz_q82f(worst_q8);
             float floor_req = (!is_mixed && primary_hd->min_token_floor < 0.0f)
                                   ? primary_hd->min_token_floor
                                   : dec->cfg.min_token_floor;
@@ -802,11 +1090,11 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
                 floor_req = -7.5f;
             }
             if (worst >= floor_req) {
-                float sc = kw->dp_score[fend] / (float)N;
+                float sc = dp[fend].score / (float)N;
                 if (sc > best_score) {
                     best_score = sc;
                     best_id = kw->id;
-                    best_dur = (int)kw->dp_start[fend];
+                    best_dur = (int)dp[fend].dur;
                     best_nb = active_nb;
                     best_worst = worst;
                 }
@@ -817,7 +1105,7 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
                     if (triggered_id < 0 || sc > best_trig_score) {
                         triggered_id = kw->id;
                         best_trig_score = sc;
-                        trig_dur = (int)kw->dp_start[fend];
+                        trig_dur = (int)dp[fend].dur;
                         trig_nb = active_nb;
                         trig_worst = worst;
                     }
@@ -847,8 +1135,10 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
     dec->frame_idx++;
     if (triggered_id >= 0) {
         dec->cooldown_until = dec->frame_idx + dec->cfg.cooldown_frames;
-        for (int k = 0; k < dec->num_keywords; ++k) {
-            reset_kw_dp(&dec->keywords[k], dec->cfg.decode_mode);
+        for (int k = 0; dec->keywords && k < dec->num_keywords; ++k) {
+            if (dec->keywords[k]) {
+                xz_wake_keyword_reset(dec->keywords[k], dec->cfg.decode_mode);
+            }
         }
     }
     return triggered_id;
@@ -877,135 +1167,136 @@ static int step_peak_stay(xz_wake_decoder_t* dec, const float* log_probs, int vo
     float best_worst = XZ_NEG_INF;
     const int max_blank_gap = dec->cfg.max_blank_gap;
     const int max_tok_stay = dec->cfg.max_tok_stay;
+    xz_wake_dp_state_t* next = dec->scratch_next;
 
-    for (int k = 0; k < dec->num_keywords; ++k) {
-        xz_wake_keyword_t* kw = &dec->keywords[k];
-        if (!kw->enabled)
+    for (int k = 0; dec->keywords && k < dec->num_keywords; ++k) {
+        xz_wake_keyword_t* kw = dec->keywords[k];
+        if (!kw || !kw->enabled || kw->n_states < (uint8_t)(2 * kw->n_tokens + 1))
             continue;
-        const int L = kw->n_tokens;
+        const int L = (int)kw->n_tokens;
         const int S = 2 * L + 1;
+        xz_wake_dp_state_t* dp = kw_dp(kw);
 
-        float* next_score = dec->scratch_next_score;
-        float* next_prev_min = dec->scratch_next_prev_min;
-        float* next_cur_peak = dec->scratch_next_cur_peak;
-        int32_t* next_start = dec->scratch_next_start;
-        int16_t* next_gap = dec->scratch_next_gap;
-
-        next_score[0] = 0.0f;
-        next_prev_min[0] = 0.0f;
-        next_cur_peak[0] = 0.0f;
-        next_start[0] = t + 1;
-        next_gap[0] = 0;
+        memset(&next[0], 0, sizeof(next[0]));
+        next[0].score = 0.0f;
 
         for (int s = 1; s < S; ++s) {
             int is_tok = (s & 1);
             int tok_pos = s >> 1;
 
             if (is_tok) {
-                float tok_lp = eval_kw_token_lp(kw, tok_pos, log_probs, vocab_size);
-                float best_sc = XZ_NEG_INF, best_pm = XZ_NEG_INF, best_cp = XZ_NEG_INF;
-                int32_t best_st = -1;
-                int16_t best_g = 0;
+                float tok_lp = eval_kw_token_lp(dec, kw, tok_pos, log_probs, vocab_size);
+                int16_t tok_q8 = xz_f2q8(tok_lp);
+                float best_sc = XZ_NEG_INF;
+                int16_t best_pm = XZ_Q8_NEG_INF, best_cp = XZ_Q8_NEG_INF;
+                uint8_t best_dur_u8 = 0, best_g = 0;
 
-                if (kw->dp_score[s] > XZ_NEG_INF * 0.5f &&
-                    (max_tok_stay <= 0 || kw->dp_gap[s] < max_tok_stay)) {
-                    float prev_cp = kw->dp_cur_peak[s];
-                    float cp = (tok_lp > prev_cp) ? tok_lp : prev_cp;
+                if (dp[s].score > XZ_NEG_INF * 0.5f &&
+                    (max_tok_stay <= 0 || (int)dp[s].gap < max_tok_stay)) {
+                    float prev_cp = xz_q82f(dp[s].cur_peak_q8);
+                    int16_t cp_q8 = (tok_q8 > dp[s].cur_peak_q8) ? tok_q8 : dp[s].cur_peak_q8;
                     float upgrade = (tok_lp > prev_cp) ? (tok_lp - prev_cp) : 0.0f;
                     float guard = (tok_lp < best_any) ? (tok_lp - best_any) : 0.0f;
-                    best_sc = kw->dp_score[s] + upgrade + guard;
-                    best_pm = kw->dp_prev_min[s];
-                    best_cp = cp;
-                    best_st = kw->dp_start[s];
-                    best_g = kw->dp_gap[s] + 1;
+                    best_sc = dp[s].score + upgrade + guard;
+                    best_pm = dp[s].prev_min_q8;
+                    best_cp = cp_q8;
+                    best_dur_u8 = (dp[s].dur < 255) ? (uint8_t)(dp[s].dur + 1u) : 255;
+                    best_g = (dp[s].gap < 255) ? (uint8_t)(dp[s].gap + 1u) : 255;
                 }
-                if (kw->dp_score[s - 1] > XZ_NEG_INF * 0.5f) {
-                    float sc = kw->dp_score[s - 1] + tok_lp;
+                if (dp[s - 1].score > XZ_NEG_INF * 0.5f) {
+                    float sc = dp[s - 1].score + tok_lp;
                     if (sc > best_sc) {
                         best_sc = sc;
-                        best_pm = (s == 1) ? 0.0f : kw->dp_prev_min[s - 1];
-                        best_cp = tok_lp;
-                        best_st = (s == 1) ? t : kw->dp_start[s - 1];
+                        best_pm = (s == 1) ? 0 : dp[s - 1].prev_min_q8;
+                        best_cp = tok_q8;
+                        best_dur_u8 = (s == 1)
+                                          ? 1u
+                                          : ((dp[s - 1].dur < 255) ? (uint8_t)(dp[s - 1].dur + 1u)
+                                                                   : 255u);
                         best_g = 1;
                     }
                 }
-                if (s >= 3 && kw->alt_tok[tok_pos][0] != kw->alt_tok[tok_pos - 1][0] &&
-                    kw->dp_score[s - 2] > XZ_NEG_INF * 0.5f) {
-                    float sc = kw->dp_score[s - 2] + tok_lp;
+                if (s >= 3 && kw_primary_tok(kw, tok_pos) != kw_primary_tok(kw, tok_pos - 1) &&
+                    dp[s - 2].score > XZ_NEG_INF * 0.5f) {
+                    float sc = dp[s - 2].score + tok_lp;
                     if (sc > best_sc) {
-                        float prev_done_min = (s == 3)
-                                                  ? kw->dp_cur_peak[s - 2]
-                                                  : (kw->dp_cur_peak[s - 2] < kw->dp_prev_min[s - 2]
-                                                         ? kw->dp_cur_peak[s - 2]
-                                                         : kw->dp_prev_min[s - 2]);
+                        int16_t prev_done_min =
+                            (s == 3) ? dp[s - 2].cur_peak_q8
+                                     : ((dp[s - 2].cur_peak_q8 < dp[s - 2].prev_min_q8)
+                                            ? dp[s - 2].cur_peak_q8
+                                            : dp[s - 2].prev_min_q8);
                         best_sc = sc;
                         best_pm = prev_done_min;
-                        best_cp = tok_lp;
-                        best_st = kw->dp_start[s - 2];
+                        best_cp = tok_q8;
+                        best_dur_u8 =
+                            (dp[s - 2].dur < 255) ? (uint8_t)(dp[s - 2].dur + 1u) : 255u;
                         best_g = 1;
                     }
                 }
-                next_score[s] = best_sc;
-                next_prev_min[s] = best_pm;
-                next_cur_peak[s] = best_cp;
-                next_start[s] = best_st;
-                next_gap[s] = best_g;
+                next[s].score = best_sc;
+                next[s].prev_min_q8 = best_pm;
+                next[s].cur_peak_q8 = best_cp;
+                next[s].pref_q8 = 0;
+                next[s].pref_min_q8 = 0;
+                next[s].dur = best_dur_u8;
+                next[s].gap = best_g;
+                next[s].nb = 0;
+                next[s].nb_mask = 0;
             } else {
                 if (s == S - 1) {
-                    next_score[s] = XZ_NEG_INF;
-                    next_prev_min[s] = XZ_NEG_INF;
-                    next_cur_peak[s] = XZ_NEG_INF;
-                    next_start[s] = -1;
-                    next_gap[s] = 0;
+                    next[s].score = XZ_NEG_INF;
+                    next[s].prev_min_q8 = XZ_Q8_NEG_INF;
+                    next[s].cur_peak_q8 = XZ_Q8_NEG_INF;
+                    next[s].dur = 0;
+                    next[s].gap = 0;
                     continue;
                 }
-                float best_sc = XZ_NEG_INF, best_pm = XZ_NEG_INF;
-                int32_t best_st = -1;
-                int16_t best_g = 0;
-                if (kw->dp_score[s] > XZ_NEG_INF * 0.5f &&
-                    (max_blank_gap <= 0 || kw->dp_gap[s] < max_blank_gap)) {
-                    best_sc = kw->dp_score[s] + blank_lp;
-                    best_pm = kw->dp_prev_min[s];
-                    best_st = kw->dp_start[s];
-                    best_g = kw->dp_gap[s] + 1;
+                float best_sc = XZ_NEG_INF;
+                int16_t best_pm = XZ_Q8_NEG_INF;
+                uint8_t best_dur_u8 = 0, best_g = 0;
+                if (dp[s].score > XZ_NEG_INF * 0.5f &&
+                    (max_blank_gap <= 0 || (int)dp[s].gap < max_blank_gap)) {
+                    best_sc = dp[s].score + blank_lp;
+                    best_pm = dp[s].prev_min_q8;
+                    best_dur_u8 = (dp[s].dur < 255) ? (uint8_t)(dp[s].dur + 1u) : 255u;
+                    best_g = (dp[s].gap < 255) ? (uint8_t)(dp[s].gap + 1u) : 255u;
                 }
-                if (kw->dp_score[s - 1] > XZ_NEG_INF * 0.5f) {
-                    float sc = kw->dp_score[s - 1] + blank_lp;
+                if (dp[s - 1].score > XZ_NEG_INF * 0.5f) {
+                    float sc = dp[s - 1].score + blank_lp;
                     if (sc > best_sc) {
-                        float done_min = (s == 2) ? kw->dp_cur_peak[s - 1]
-                                                  : (kw->dp_cur_peak[s - 1] < kw->dp_prev_min[s - 1]
-                                                         ? kw->dp_cur_peak[s - 1]
-                                                         : kw->dp_prev_min[s - 1]);
+                        int16_t done_min =
+                            (s == 2) ? dp[s - 1].cur_peak_q8
+                                     : ((dp[s - 1].cur_peak_q8 < dp[s - 1].prev_min_q8)
+                                            ? dp[s - 1].cur_peak_q8
+                                            : dp[s - 1].prev_min_q8);
                         best_sc = sc;
                         best_pm = done_min;
-                        best_st = kw->dp_start[s - 1];
+                        best_dur_u8 =
+                            (dp[s - 1].dur < 255) ? (uint8_t)(dp[s - 1].dur + 1u) : 255u;
                         best_g = 1;
                     }
                 }
-                next_score[s] = best_sc;
-                next_prev_min[s] = best_pm;
-                next_cur_peak[s] = 0.0f;
-                next_start[s] = best_st;
-                next_gap[s] = best_g;
+                next[s].score = best_sc;
+                next[s].prev_min_q8 = best_pm;
+                next[s].cur_peak_q8 = 0;
+                next[s].dur = best_dur_u8;
+                next[s].gap = best_g;
             }
         }
 
-        memcpy(kw->dp_score, next_score, (size_t)S * sizeof(float));
-        memcpy(kw->dp_prev_min, next_prev_min, (size_t)S * sizeof(float));
-        memcpy(kw->dp_cur_peak, next_cur_peak, (size_t)S * sizeof(float));
-        memcpy(kw->dp_start, next_start, (size_t)S * sizeof(int32_t));
-        memcpy(kw->dp_gap, next_gap, (size_t)S * sizeof(int16_t));
+        memcpy(dp, next, (size_t)S * sizeof(xz_wake_dp_state_t));
 
         const int end_s = S - 2;
-        float end_score = kw->dp_score[end_s];
-        int32_t st_f = kw->dp_start[end_s];
+        float end_score = dp[end_s].score;
+        int dur = (int)dp[end_s].dur;
 
-        if (end_score > XZ_NEG_INF * 0.5f && st_f >= 0) {
-            float true_min = (L == 1) ? kw->dp_cur_peak[end_s]
-                                      : (kw->dp_cur_peak[end_s] < kw->dp_prev_min[end_s]
-                                             ? kw->dp_cur_peak[end_s]
-                                             : kw->dp_prev_min[end_s]);
-            int dur = (t - st_f) + 1;
+        if (end_score > XZ_NEG_INF * 0.5f && dur > 0) {
+            int16_t true_min_q8 =
+                (L == 1) ? dp[end_s].cur_peak_q8
+                         : ((dp[end_s].cur_peak_q8 < dp[end_s].prev_min_q8) ? dp[end_s].cur_peak_q8
+                                                                            : dp[end_s].prev_min_q8);
+            float true_min = xz_q82f(true_min_q8);
+            int32_t st_f = t - dur + 1;
             int min_dur = L * dec->cfg.min_frames_per_tok;
             int max_dur = L * dec->cfg.max_frames_per_tok;
             if (max_dur >= XZ_WAKE_FILLER_HIST_LEN - 2)
@@ -1064,8 +1355,10 @@ static int step_peak_stay(xz_wake_decoder_t* dec, const float* log_probs, int vo
     dec->frame_idx++;
     if (triggered_id >= 0) {
         dec->cooldown_until = dec->frame_idx + dec->cfg.cooldown_frames;
-        for (int k = 0; k < dec->num_keywords; ++k) {
-            reset_kw_dp(&dec->keywords[k], dec->cfg.decode_mode);
+        for (int k = 0; dec->keywords && k < dec->num_keywords; ++k) {
+            if (dec->keywords[k]) {
+                xz_wake_keyword_reset(dec->keywords[k], dec->cfg.decode_mode);
+            }
         }
     }
     return triggered_id;

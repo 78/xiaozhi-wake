@@ -9,9 +9,11 @@
 #include <string.h>
 
 static const char* find_keyword_label(const xz_wake_decoder_t* dec, int id) {
+    if (!dec || !dec->keywords)
+        return "";
     for (int i = 0; i < dec->num_keywords; ++i) {
-        if (dec->keywords[i].id == id) {
-            return dec->keywords[i].label;
+        if (dec->keywords[i] && dec->keywords[i]->id == id) {
+            return dec->keywords[i]->label ? dec->keywords[i]->label : "";
         }
     }
     return "";
@@ -59,6 +61,13 @@ int xz_wake_init(xz_wake_t* wake, const void* model_blob, size_t blob_size, void
     return 0;
 }
 
+void xz_wake_deinit(xz_wake_t* wake) {
+    if (!wake)
+        return;
+    xz_wake_decoder_deinit(&wake->decoder);
+    wake->net = NULL;
+}
+
 void xz_wake_reset(xz_wake_t* wake) {
     if (!wake)
         return;
@@ -82,6 +91,16 @@ int xz_wake_set_heads(xz_wake_t* wake, const xz_wake_head_desc_t* heads, int num
     return wake ? xz_wake_decoder_set_heads(&wake->decoder, heads, num_heads) : -1;
 }
 
+void xz_wake_set_allocator(xz_wake_t* wake, xz_wake_alloc_fn alloc_fn, xz_wake_free_fn free_fn,
+                           void* ctx) {
+    if (wake)
+        xz_wake_decoder_set_allocator(&wake->decoder, alloc_fn, free_fn, ctx);
+}
+
+int xz_wake_set_keywords(xz_wake_t* wake, xz_wake_keyword_t** keywords, int num_keywords) {
+    return wake ? xz_wake_decoder_set_keywords(&wake->decoder, keywords, num_keywords) : -1;
+}
+
 void xz_wake_clear_keywords(xz_wake_t* wake) {
     if (wake)
         xz_wake_decoder_clear_keywords(&wake->decoder);
@@ -100,6 +119,10 @@ int xz_wake_add_keyword(xz_wake_t* wake, int id, const char* label, const uint8_
     return wake ? xz_wake_decoder_add_keyword(&wake->decoder, id, label, tokens, n_tokens,
                                               custom_threshold)
                 : -1;
+}
+
+int xz_wake_remove_keyword(xz_wake_t* wake, int id) {
+    return wake ? xz_wake_decoder_remove_keyword(&wake->decoder, id) : -1;
 }
 
 void xz_wake_set_sensitivity_offset(xz_wake_t* wake, float offset) {

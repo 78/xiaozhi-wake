@@ -17,13 +17,14 @@
 #include "xz_wake_fbank.h"
 #include "xz_wake_format.h"
 #include "xz_wake_net.h"
+#include "xz_wake_vocab.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 #define XZ_WAKE_VERSION_MAJOR 0
-#define XZ_WAKE_VERSION_MINOR 1
+#define XZ_WAKE_VERSION_MINOR 2
 #define XZ_WAKE_VERSION_PATCH 0
 
 /* Unified engine configuration */
@@ -73,12 +74,16 @@ void xz_wake_default_config(xz_wake_config_t* cfg);
 size_t xz_wake_net_required_arena(const void* model_blob, size_t blob_size);
 
 /*
- * Initialize an xz_wake_t instance using caller-supplied network arena (zero dynamic allocation).
+ * Initialize an xz_wake_t instance using caller-supplied network arena.
  * model_blob must stay valid for the lifetime of wake.
+ * Call xz_wake_deinit() when finished to release any managed keyword allocations.
  * Returns 0 on success, negative error code on failure.
  */
 int xz_wake_init(xz_wake_t* wake, const void* model_blob, size_t blob_size, void* net_arena,
                  size_t net_arena_size, const xz_wake_config_t* cfg);
+
+/* Release any decoder-owned keyword allocations (does not free net_arena or model_blob). */
+void xz_wake_deinit(xz_wake_t* wake);
 
 /* Reset all streaming FBank, TCN, decoder, and PCM energy buffers. */
 void xz_wake_reset(xz_wake_t* wake);
@@ -89,13 +94,19 @@ const xz_wake_model_header_t* xz_wake_model_header(const xz_wake_t* wake);
 /* Multi-Head descriptor configuration */
 int xz_wake_set_heads(xz_wake_t* wake, const xz_wake_head_desc_t* heads, int num_heads);
 
-/* Keyword management (zero-shot, instant hot-swap!) */
+/* Custom allocator or zero-malloc external keyword array binding */
+void xz_wake_set_allocator(xz_wake_t* wake, xz_wake_alloc_fn alloc_fn, xz_wake_free_fn free_fn,
+                           void* ctx);
+int xz_wake_set_keywords(xz_wake_t* wake, xz_wake_keyword_t** keywords, int num_keywords);
+
+/* Managed dynamic keyword management (zero-shot, unlimited count, instant hot-swap!) */
 void xz_wake_clear_keywords(xz_wake_t* wake);
 int xz_wake_add_keyword_u16(xz_wake_t* wake, int id, const char* label, const uint16_t* tokens,
                             int n_tokens, const uint16_t* alt_toks, const uint8_t* alt_cnts,
                             int max_alts, float custom_threshold);
 int xz_wake_add_keyword(xz_wake_t* wake, int id, const char* label, const uint8_t* tokens,
                         int n_tokens, float custom_threshold);
+int xz_wake_remove_keyword(xz_wake_t* wake, int id);
 
 /* Runtime tuning setters */
 void xz_wake_set_sensitivity_offset(xz_wake_t* wake, float offset);

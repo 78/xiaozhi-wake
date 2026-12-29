@@ -74,10 +74,30 @@ int strncmp(const char* a, const char* b, size_t n) {
 
 /* ---------- Static 16-byte-aligned linear memory buffers ---------- */
 #define WASM_HEAP_BYTES (2u * 1024u * 1024u)
+#define WASM_KW_ARENA_BYTES (64u * 1024u)
 #define WASM_PCM_CAP 16384
 
 static uint8_t s_heap[WASM_HEAP_BYTES] __attribute__((aligned(16)));
 static uint32_t s_heap_off = 0;
+
+static uint8_t s_kw_arena[WASM_KW_ARENA_BYTES] __attribute__((aligned(16)));
+static uint32_t s_kw_arena_off = 0;
+
+static void* wasm_kw_alloc(size_t size, void* ctx) {
+    (void)ctx;
+    uint32_t aligned = (s_kw_arena_off + 7u) & ~7u;
+    if (aligned + size > WASM_KW_ARENA_BYTES) {
+        return NULL;
+    }
+    void* ptr = &s_kw_arena[aligned];
+    s_kw_arena_off = (aligned + (uint32_t)size + 7u) & ~7u;
+    return ptr;
+}
+
+static void wasm_kw_free(void* ptr, void* ctx) {
+    (void)ptr;
+    (void)ctx;
+}
 
 static int16_t s_pcm_buf[WASM_PCM_CAP] __attribute__((aligned(16)));
 static uint16_t s_tok_buf[XZ_WAKE_MAX_KW_TOKENS];
@@ -93,6 +113,7 @@ static xz_wake_result_t s_last_res;
 WASM_EXPORT("wasm_heap_reset")
 void wasm_heap_reset(void) {
     s_heap_off = 0;
+    s_kw_arena_off = 0;
     s_initialized = 0;
     s_arena_bytes = 0;
 }
@@ -156,6 +177,8 @@ int32_t wasm_init(const void* model_blob, uint32_t blob_size, int32_t min_pcm_pe
         s_initialized = 0;
         return rc - 10;
     }
+    s_kw_arena_off = 0;
+    xz_wake_set_allocator(&s_wake, wasm_kw_alloc, wasm_kw_free, NULL);
     s_initialized = 1;
     s_arena_bytes = (uint32_t)arena_sz;
     memset(&s_last_res, 0, sizeof(s_last_res));
@@ -207,8 +230,11 @@ int32_t wasm_model_is_tiny(void) {
 
 WASM_EXPORT("wasm_clear_keywords")
 void wasm_clear_keywords(void) {
-    if (s_initialized)
-        xz_wake_clear_keywords(&s_wake);
+    if (s_initialized) {
+        xz_wake_decoder_deinit(&s_wake.decoder);
+        s_kw_arena_off = 0;
+        xz_wake_set_allocator(&s_wake, wasm_kw_alloc, wasm_kw_free, NULL);
+    }
 }
 
 WASM_EXPORT("wasm_add_keyword")

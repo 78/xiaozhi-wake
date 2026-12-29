@@ -274,7 +274,7 @@
       const MAX_ALT = 6;
       const enc = new TextEncoder();
 
-      for (let idx = 0; idx < kwSpecs.length && idx < 8; idx++) {
+      for (let idx = 0; idx < kwSpecs.length; idx++) {
         const k = kwSpecs[idx];
         const toks = k.tokens;
         if (!toks || !toks.length || toks.length > 16) continue;

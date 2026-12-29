@@ -15,7 +15,6 @@
 extern "C" {
 #endif
 
-#define XZ_WAKE_MAX_KEYWORDS 8
 #define XZ_WAKE_MAX_KW_TOKENS 16
 #define XZ_WAKE_MAX_ALT_TOKENS 6
 #define XZ_WAKE_FILLER_HIST_LEN 64 /* 64 * 40ms = 2.56s rolling LLR prefix sum */
@@ -29,6 +28,10 @@ extern "C" {
 #define XZ_WAKE_LANG_ZH_ONLY 1
 #define XZ_WAKE_LANG_EN_ONLY 2
 #define XZ_WAKE_LANG_BILINGUAL 3
+
+/* Optional custom allocator callbacks for managed keyword APIs */
+typedef void* (*xz_wake_alloc_fn)(size_t size, void* ctx);
+typedef void (*xz_wake_free_fn)(void* ptr, void* ctx);
 
 typedef struct {
     int decode_mode;           /* 0=Peak-Stay, 1=NLL-Gated, 2=Multi-Head (default) */
@@ -63,29 +66,48 @@ typedef struct {
     int cooldown_frames; /* Refractory period after trigger (default 35 = 1.4s) */
 } xz_wake_decoder_cfg_t;
 
+/* Compact 16-byte CTC-DP state slot (float score + Q8 log-probs + 4x u8 counters) */
+typedef struct {
+    float score;
+    int16_t prev_min_q8;
+    int16_t cur_peak_q8;
+    int16_t pref_q8;
+    int16_t pref_min_q8;
+    uint8_t dur;
+    uint8_t gap;
+    uint8_t nb;
+    uint8_t nb_mask;
+} xz_wake_dp_state_t;
+
+/*
+ * Variable-length compact keyword record (~100-250 bytes total including DP states).
+ * Layout in contiguous buffer:
+ *   [0]               xz_wake_keyword_t header
+ *   [dp_off]          xz_wake_dp_state_t dp[n_states]
+ *   [alt_toks_off]    uint16_t alt_toks[total_alts]
+ *   [alt_offsets_off] uint8_t  alt_offsets[n_tokens]
+ *   [alt_cnt_off]     uint8_t  alt_cnt[n_tokens]
+ *   [tok_head_off]    uint8_t  tok_head[n_tokens]
+ *   [label_off]       char     inline_label[label_len] (if label_len > 0)
+ */
 typedef struct {
     int id;
-    int n_tokens;
-    char label[48];
-    uint16_t alt_tok[XZ_WAKE_MAX_KW_TOKENS][XZ_WAKE_MAX_ALT_TOKENS];
-    float alt_pen[XZ_WAKE_MAX_KW_TOKENS][XZ_WAKE_MAX_ALT_TOKENS];
-    uint8_t alt_cnt[XZ_WAKE_MAX_KW_TOKENS];
-    uint8_t tok_head[XZ_WAKE_MAX_KW_TOKENS]; /* Head index (0..num_heads-1) per token */
-    uint8_t head_mask;                       /* Bitmask of acoustic heads referenced by this kw */
-    float custom_threshold;                  /* <= -90.0 uses global cfg.threshold */
-    float sensitivity_offset;                /* Per-keyword offset (+stricter / -more sensitive) */
-    uint8_t enabled;                         /* 1 = active, 0 = muted */
-
-    /* Streaming CTC DP state: up to 2 * n_tokens + 1 states */
-    float dp_score[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    float dp_prev_min[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    float dp_cur_peak[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    float dp_pref[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    float dp_pref_min[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    int32_t dp_start[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    int16_t dp_gap[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    uint8_t dp_nb[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    uint8_t dp_nb_mask[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
+    float custom_threshold;   /* <= -90.0 uses global cfg.threshold */
+    float sensitivity_offset; /* Per-keyword offset (+stricter / -more sensitive) */
+    const char* label;        /* External pointer or points into inline_label */
+    uint8_t n_tokens;
+    uint8_t n_states;
+    uint8_t total_alts;
+    uint8_t head_mask; /* Bitmask of acoustic heads referenced by this keyword */
+    uint8_t enabled;   /* 1 = active, 0 = muted */
+    uint8_t flags;     /* Reserved for caller metadata (e.g. wake word vs local command) */
+    uint16_t label_len;
+    uint16_t dp_off;
+    uint16_t alt_toks_off;
+    uint16_t alt_offsets_off;
+    uint16_t alt_cnt_off;
+    uint16_t tok_head_off;
+    uint16_t label_off;
 } xz_wake_keyword_t;
 
 typedef struct {
@@ -93,8 +115,16 @@ typedef struct {
     xz_wake_head_desc_t heads[XZ_WAKE_MAX_HEADS];
     int num_heads;
 
-    xz_wake_keyword_t keywords[XZ_WAKE_MAX_KEYWORDS];
+    /* Dynamic keyword pointer list (managed via allocator OR externally bound) */
+    xz_wake_keyword_t** keywords;
     int num_keywords;
+    int keywords_cap;
+    uint8_t owns_keywords;
+
+    xz_wake_alloc_fn alloc_fn;
+    xz_wake_free_fn free_fn;
+    void* alloc_ctx;
+
     int32_t frame_idx;
     int32_t cooldown_until;
     float filler_prefix[XZ_WAKE_FILLER_HIST_LEN];
@@ -105,22 +135,36 @@ typedef struct {
     int last_active_nb;
     float last_worst_token_lp;
 
-    /* Scratch buffers stored inside struct (keeps audio task stack tiny!) */
-    float scratch_next_score[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    float scratch_next_prev_min[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    float scratch_next_cur_peak[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    float scratch_next_pref[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    float scratch_next_pref_min[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    int32_t scratch_next_start[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    int16_t scratch_next_gap[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    uint8_t scratch_next_nb[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
-    uint8_t scratch_next_nb_mask[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
+    /* Compact scratch buffer stored inside struct (keeps audio task stack tiny!) */
+    xz_wake_dp_state_t scratch_next[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
 } xz_wake_decoder_t;
 
 void xz_wake_decoder_default_cfg(xz_wake_decoder_cfg_t* cfg);
 void xz_wake_decoder_init(xz_wake_decoder_t* dec, const xz_wake_decoder_cfg_t* cfg);
+void xz_wake_decoder_deinit(xz_wake_decoder_t* dec);
 void xz_wake_decoder_reset(xz_wake_decoder_t* dec);
 void xz_wake_decoder_clear_keywords(xz_wake_decoder_t* dec);
+
+/* Configure custom allocator for managed keyword APIs (defaults to malloc/free when available). */
+void xz_wake_decoder_set_allocator(xz_wake_decoder_t* dec, xz_wake_alloc_fn alloc_fn,
+                                   xz_wake_free_fn free_fn, void* ctx);
+
+/*
+ * Zero-malloc / external storage API (ideal for C++ std::vector, PSRAM, or static arenas):
+ *   1. Compute exact byte size with xz_wake_keyword_required_bytes().
+ *   2. Initialize each compact keyword into a 4-byte-aligned buffer via xz_wake_keyword_init().
+ *   3. Bind the pointer array with xz_wake_decoder_set_keywords() (unlimited keywords!).
+ */
+size_t xz_wake_keyword_required_bytes(int n_tokens, int total_alts, int decode_mode,
+                                      size_t label_copy_len);
+xz_wake_keyword_t* xz_wake_keyword_init(const xz_wake_decoder_t* dec, void* buf, size_t buf_size,
+                                        int id, const char* label, int copy_label,
+                                        const uint16_t* tokens, int n_tokens,
+                                        const uint16_t* alt_toks, const uint8_t* alt_cnts,
+                                        int max_alts, float custom_threshold);
+void xz_wake_keyword_reset(xz_wake_keyword_t* kw, int decode_mode);
+int xz_wake_decoder_set_keywords(xz_wake_decoder_t* dec, xz_wake_keyword_t** keywords,
+                                 int num_keywords);
 
 /*
  * Configure explicit Multi-Head acoustic descriptors (1..XZ_WAKE_MAX_HEADS).
@@ -137,7 +181,7 @@ void xz_wake_decoder_init_uni448_heads(xz_wake_decoder_t* dec);
 /* Find head index by language tag (e.g. "zh", "en", "ja"), or -1 if not found. */
 int xz_wake_decoder_find_head(const xz_wake_decoder_t* dec, const char* lang);
 
-/* Register a keyword using uint16 token IDs and optional flattened dialect alternates. */
+/* Managed dynamic keyword registration (unlimited count, uses configured/default allocator). */
 int xz_wake_decoder_add_keyword_u16(xz_wake_decoder_t* dec, int id, const char* label,
                                     const uint16_t* tokens, int n_tokens, const uint16_t* alt_toks,
                                     const uint8_t* alt_cnts, int max_alts, float custom_threshold);
@@ -145,6 +189,9 @@ int xz_wake_decoder_add_keyword_u16(xz_wake_decoder_t* dec, int id, const char* 
 /* Legacy 112-vocab uint8 keyword registration. */
 int xz_wake_decoder_add_keyword(xz_wake_decoder_t* dec, int id, const char* label,
                                 const uint8_t* tokens, int n_tokens, float custom_threshold);
+
+/* Remove a managed keyword by id. Returns 0 on success, -1 if not found or externally owned. */
+int xz_wake_decoder_remove_keyword(xz_wake_decoder_t* dec, int id);
 
 /* Runtime parameter setters (safe between frames; zero model reload) */
 void xz_wake_decoder_set_sensitivity_offset(xz_wake_decoder_t* dec, float offset);

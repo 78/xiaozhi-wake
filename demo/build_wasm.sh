@@ -45,6 +45,7 @@ CFLAGS=(
   -ffreestanding
   -fno-builtin
   -fno-exceptions
+  -DXZ_WAKE_NO_STDLIB
   -DNDEBUG
   -I"$DIR/wasm_libc"
   -I"$ROOT/include"
@@ -57,6 +58,7 @@ SRCS=(
   "$ROOT/src/xz_wake_fbank.c"
   "$ROOT/src/xz_wake_net.c"
   "$ROOT/src/xz_wake_decoder.c"
+  "$ROOT/src/xz_wake_vocab.c"
 )
 
 OBJS=()

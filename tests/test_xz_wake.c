@@ -84,7 +84,7 @@ static void test_sensitivity_and_enable_controls(void) {
     const uint16_t kw_zh[] = {216, 115, 345, 387}; /* ni hao xiao zhi */
     assert(xz_wake_decoder_add_keyword_u16(&dec, 1, "ni hao xiao zhi", kw_zh, 4, NULL, NULL, 0,
                                            -2.80f) == 0);
-    assert(dec.keywords[0].head_mask == (1u << 0));
+    assert(dec.keywords[0]->head_mask == (1u << 0));
 
     /* 0) Jammed 4-frame (160ms) burst must NOT trigger 4-syllable Chinese keyword (min_dur=7) */
     int hit = feed_spaced_tokens(&dec, kw_zh, 4, 448, 0);
@@ -117,6 +117,7 @@ static void test_sensitivity_and_enable_controls(void) {
     xz_wake_decoder_set_language_mode(&dec, XZ_WAKE_LANG_EN_ONLY);
     hit = feed_spaced_tokens(&dec, kw_zh, 4, 448, 1);
     assert(hit == -1);
+    xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_sensitivity_and_enable_controls\n");
 }
 
@@ -132,7 +133,7 @@ static void test_mixed_multi_head_gate(void) {
     const uint16_t kw_mix[] = {421, 411, 345, 387};
     assert(xz_wake_decoder_add_keyword_u16(&dec, 7, "Hi xiao zhi", kw_mix, 4, NULL, NULL, 0,
                                            -3.50f) == 0);
-    assert(dec.keywords[0].head_mask == ((1u << 0) | (1u << 1)));
+    assert(dec.keywords[0]->head_mask == ((1u << 0) | (1u << 1)));
 
     float lp[448];
     /* Pure-ZH activity only (EN head stays blank=0.99): must be blocked by mixed gate! */
@@ -162,6 +163,7 @@ static void test_mixed_multi_head_gate(void) {
             hit = r;
     }
     assert(hit == 7);
+    xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_mixed_multi_head_gate\n");
 }
 
@@ -220,7 +222,7 @@ static void test_three_head_extensibility(void) {
     const uint16_t kw_ja[] = {250, 260, 270, 280};
     assert(xz_wake_decoder_add_keyword_u16(&dec, 99, "おはよう", kw_ja, 4, NULL, NULL, 0, -2.50f) ==
            0);
-    assert(dec.keywords[0].head_mask == (1u << 2));
+    assert(dec.keywords[0]->head_mask == (1u << 2));
 
     float lp[350];
     int hit = -1;
@@ -263,6 +265,7 @@ static void test_three_head_extensibility(void) {
             hit = r;
     }
     assert(hit == -1);
+    xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_three_head_extensibility\n");
 }
 
@@ -416,6 +419,7 @@ static void test_cross_head_suppression(void) {
         }
     }
     assert(hit == -1);
+    xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_cross_head_suppression\n");
 }
 
@@ -481,6 +485,7 @@ static void test_multi_keyword_winner_attribution(void) {
         assert(dec.last_best_id == 10);
         assert(hit_sc > -0.45f);
         assert(dec.last_worst_token_lp > -0.50f);
+        xz_wake_decoder_deinit(&dec);
     }
 
     /* Case 2: Hey Alexa fails strict threshold (-0.05), Hi Alexa passes (-2.65) -> must return
@@ -530,6 +535,7 @@ static void test_multi_keyword_winner_attribution(void) {
     assert(dec.last_best_id == 20);
     assert(hit_sc < -0.50f && hit_sc > -1.25f);
     assert(dec.last_worst_token_lp < -3.50f);
+    xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_multi_keyword_winner_attribution\n");
 }
 
@@ -606,6 +612,7 @@ static void test_path_local_activity_gate(void) {
     }
     assert(hit == 20);
     assert(dec.last_active_nb >= 3);
+    xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_path_local_activity_gate\n");
 }
 
@@ -711,6 +718,7 @@ static void test_prefix_support_and_duration_gates(void) {
     }
     assert(hit == 20);
     assert(dec.last_dur_frames >= 14);
+    xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_prefix_support_and_duration_gates\n");
 }
 
@@ -793,6 +801,7 @@ static void test_zh3_short_syllable_floor(void) {
         }
     }
     assert(hit == 2);
+    xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_zh3_short_syllable_floor\n");
 }
 
@@ -814,6 +823,7 @@ static void test_single_token_keyword_guard(void) {
                                            -2.80f) == 0);
     assert(dec.num_keywords == 1);
     assert(feed_spaced_tokens(&dec, kw4, 4, 448, 1) == 2);
+    xz_wake_decoder_deinit(&dec);
 
     /* 2) Explicit min_nb=1 allows N=1 and triggers cleanly */
     cfg.min_nb = 1;
@@ -828,13 +838,118 @@ static void test_single_token_keyword_guard(void) {
     lp[0] = logf(0.01f);
     lp[216] = logf(0.49f);
     assert(xz_wake_decoder_step(&dec, lp, 448, NULL) == 1);
+    xz_wake_decoder_deinit(&dec);
 
     /* 3) Legacy non-multi-head mode preserves N=1 registration behavior */
     xz_wake_decoder_default_cfg(&cfg);
     cfg.decode_mode = XZ_WAKE_DECODE_PEAK_STAY;
     xz_wake_decoder_init(&dec, &cfg);
     assert(xz_wake_decoder_add_keyword_u16(&dec, 1, "ni", kw1, 1, NULL, NULL, 0, -1.10f) == 0);
+    xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_single_token_keyword_guard\n");
+}
+
+static void test_dynamic_unlimited_keywords_and_compact_memory(void) {
+    /* 1) Compact size checks */
+    assert(sizeof(xz_wake_dp_state_t) == 16);
+    assert(sizeof(xz_wake_decoder_t) < 2048);
+    size_t kw4_bytes = xz_wake_keyword_required_bytes(4, 7, XZ_WAKE_DECODE_MULTI_HEAD, 0);
+    assert(kw4_bytes > 0 && kw4_bytes <= 200);
+    size_t kw2_bytes = xz_wake_keyword_required_bytes(2, 3, XZ_WAKE_DECODE_MULTI_HEAD, 0);
+    assert(kw2_bytes > 0 && kw2_bytes <= 128);
+
+    /* 2) Register 100 dynamic keywords via managed API (far beyond legacy 8-word cap!) */
+    xz_wake_decoder_cfg_t cfg;
+    xz_wake_decoder_default_cfg(&cfg);
+    xz_wake_decoder_t dec;
+    xz_wake_decoder_init(&dec, &cfg);
+    xz_wake_decoder_init_uni448_heads(&dec);
+
+    for (int i = 0; i < 100; ++i) {
+        uint16_t toks[4] = {(uint16_t)(1 + i), (uint16_t)(101 + i), (uint16_t)(201 + i),
+                            (uint16_t)(301 + i)};
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "cmd_%d", i);
+        assert(xz_wake_decoder_add_keyword_u16(&dec, 1000 + i, lbl, toks, 4, NULL, NULL, 0,
+                                               -2.80f) == i);
+    }
+    assert(dec.num_keywords == 100);
+
+    /* Trigger keyword #99 */
+    const uint16_t kw99[4] = {100, 200, 300, 400};
+    assert(feed_spaced_tokens(&dec, kw99, 4, 448, 1) == 1099);
+
+    /* Remove keyword #99 -> must no longer trigger */
+    assert(xz_wake_decoder_remove_keyword(&dec, 1099) == 0);
+    assert(dec.num_keywords == 99);
+    xz_wake_decoder_reset(&dec);
+    assert(feed_spaced_tokens(&dec, kw99, 4, 448, 1) == -1);
+    xz_wake_decoder_deinit(&dec);
+
+    /* 3) Zero-malloc external buffer binding (mirrors C++ std::vector / PSRAM storage) */
+    xz_wake_decoder_init(&dec, &cfg);
+    xz_wake_decoder_init_uni448_heads(&dec);
+    uint8_t* raw_bufs[32];
+    xz_wake_keyword_t* ptrs[32];
+    for (int i = 0; i < 32; ++i) {
+        uint16_t toks[4] = {(uint16_t)(2 + i), (uint16_t)(102 + i), (uint16_t)(202 + i),
+                            (uint16_t)(302 + i)};
+        size_t req = xz_wake_keyword_required_bytes(4, 4, XZ_WAKE_DECODE_MULTI_HEAD, 0);
+        raw_bufs[i] = (uint8_t*)malloc(req);
+        assert(raw_bufs[i] != NULL);
+        ptrs[i] = xz_wake_keyword_init(&dec, raw_bufs[i], req, 500 + i, "ext_kw", 0, toks, 4, NULL,
+                                       NULL, 0, -2.80f);
+        assert(ptrs[i] != NULL);
+    }
+    assert(xz_wake_decoder_set_keywords(&dec, ptrs, 32) == 0);
+    const uint16_t kw31[4] = {33, 133, 233, 333};
+    assert(feed_spaced_tokens(&dec, kw31, 4, 448, 1) == 531);
+    xz_wake_decoder_deinit(&dec); /* Does NOT free caller-owned buffers */
+    for (int i = 0; i < 32; ++i)
+        free(raw_bufs[i]);
+
+    printf("[PASS] test_dynamic_unlimited_keywords_and_compact_memory (dec=%zuB, kw4=%zuB, kw2=%zuB)\n",
+           sizeof(xz_wake_decoder_t), kw4_bytes, kw2_bytes);
+}
+
+static void test_pronunciation_parser_and_fuzzy_expansion(void) {
+    uint16_t toks[XZ_WAKE_MAX_KW_TOKENS];
+    int n = xz_wake_parse_pronunciation("ni hao xiao zhi", toks, XZ_WAKE_MAX_KW_TOKENS);
+    assert(n == 4);
+    assert(strcmp(xz_wake_token_name(toks[0]), "ni") == 0);
+    assert(strcmp(xz_wake_token_name(toks[1]), "hao") == 0);
+    assert(strcmp(xz_wake_token_name(toks[2]), "xiao") == 0);
+    assert(strcmp(xz_wake_token_name(toks[3]), "zhi") == 0);
+    assert(fabsf(xz_wake_recommend_threshold(toks, n, 0) - (-2.80f)) < 1e-4f);
+    assert(fabsf(xz_wake_recommend_threshold(toks, n, 1) - (-2.85f)) < 1e-4f);
+
+    /* Fuzzy alternates: ni->li, hao->fao?, zhi->zi */
+    uint16_t alts[4 * XZ_WAKE_MAX_ALT_TOKENS];
+    uint8_t alt_cnts[4];
+    int total_alts = xz_wake_expand_fuzzy_alts(toks, n, alts, alt_cnts, XZ_WAKE_MAX_ALT_TOKENS);
+    assert(total_alts >= 2);
+    assert(alt_cnts[0] == 1 && strcmp(xz_wake_token_name(alts[0]), "li") == 0);
+    assert(alt_cnts[2] == 0); /* xiao has no fuzzy alternates */
+    assert(alt_cnts[3] == 1 && strcmp(xz_wake_token_name(alts[3 * XZ_WAKE_MAX_ALT_TOKENS]), "zi") == 0);
+
+    /* English ARPAbet with optional stress digits: "S IH1 T D AW1 N" */
+    n = xz_wake_parse_pronunciation("S IH1 T D AW1 N", toks, XZ_WAKE_MAX_KW_TOKENS);
+    assert(n == 6);
+    assert(strcmp(xz_wake_token_name(toks[0]), "en_S") == 0);
+    assert(strcmp(xz_wake_token_name(toks[5]), "en_N") == 0);
+    assert(fabsf(xz_wake_recommend_threshold(toks, n, 0) - (-2.55f)) < 1e-4f);
+    assert(fabsf(xz_wake_recommend_threshold(toks, n, 1) - (-2.60f)) < 1e-4f);
+
+    /* English phonemes must NOT get fuzzy expansion */
+    uint16_t en_alts[6 * XZ_WAKE_MAX_ALT_TOKENS];
+    uint8_t en_cnts[6];
+    assert(xz_wake_expand_fuzzy_alts(toks, n, en_alts, en_cnts, XZ_WAKE_MAX_ALT_TOKENS) == 0);
+
+    /* Invalid token rejected cleanly */
+    assert(xz_wake_parse_pronunciation("notapinyin123", toks, XZ_WAKE_MAX_KW_TOKENS) == -1);
+    assert(xz_wake_parse_pronunciation("ni hao", toks, 1) == -2);
+
+    printf("[PASS] test_pronunciation_parser_and_fuzzy_expansion\n");
 }
 
 static void test_real_model_streaming(const char* xzwk_path) {
@@ -890,6 +1005,7 @@ static void test_real_model_streaming(const char* xzwk_path) {
     assert(xz_wake_feed_interleaved(&wake, stereo, 1280, 2, 0, &sres) == 0);
     assert(sres.steps_run == 1);
 
+    xz_wake_deinit(&wake);
     free(arena_raw);
     free(blob_raw);
     printf("[PASS] test_real_model_streaming (%s, arena=%zu bytes)\n", xzwk_path, arena_sz);
@@ -906,6 +1022,8 @@ int main(int argc, char** argv) {
     test_prefix_support_and_duration_gates();
     test_zh3_short_syllable_floor();
     test_single_token_keyword_guard();
+    test_dynamic_unlimited_keywords_and_compact_memory();
+    test_pronunciation_parser_and_fuzzy_expansion();
     for (int i = 1; i < argc; ++i) {
         test_real_model_streaming(argv[i]);
     }

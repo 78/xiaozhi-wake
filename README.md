@@ -6,7 +6,7 @@ Define **any custom English or Mandarin wake word at runtime** — no per-keywor
 
 > **Try it right now in your browser (zero hardware required):**  
 > **[https://78.github.io/xiaozhi-wake/demo/](https://78.github.io/xiaozhi-wake/demo/)**  
-> Runs the exact same C99 INT8 engine compiled to a standalone `34 KB` WebAssembly module (`100%` bit-exact with ESP32). Test `small` and `tiny` with your computer microphone or any WAV file.
+> Runs the exact same C99 INT8 engine compiled to a standalone `35 KB` WebAssembly module (`100%` bit-exact with ESP32). Test `small` and `tiny` with your computer microphone or any WAV file.
 
 ---
 
@@ -24,7 +24,8 @@ Both models share the exact same Multi-Head Streaming DS-TCN architecture, `.xzw
 ## Key Features
 
 1. **4-Zero Embedded Architecture**
-   - **Zero-shot**: Hot-swap arbitrary wake words in milliseconds from English ARPAbet phonemes or Mandarin syllable sequences (with optional dialect fuzzy alternates `zh/z`, `n/l`, `in/ing`, `f/h`).
+   - **Zero-shot & unlimited keywords**: Hot-swap arbitrary wake words and local voice commands in milliseconds with zero fixed keyword cap (`~180 B` per 4-syllable keyword, `~100 B` per 2-syllable command; supports custom allocators or zero-malloc external storage for C++ `std::vector` / PSRAM).
+   - **Built-in zero-RAM pronunciation parser (`xz_wake_vocab.h`)**: Parse toneless Mandarin pinyin (`"ni hao xiao zhi"`, `"zuo xia"`) and uppercase English ARPAbet (`"HH EY N OW V AH"`, `"S IH T D AW N"`) plus dialect fuzzy alternates (`zh/z`, `n/l`, `in/ing`, `f/h`) directly on-device (`~2.3 KB` Flash `.rodata`, `0 B` RAM).
    - **Zero-point = 0**: End-to-end symmetric INT8 integer inference from Mel-FBank to Q8 logits; no float matrix multiplies, no interpreter overhead.
    - **Zero-copy**: 16-byte aligned `.xzwk` binary weights read directly from Flash `mmap` or PSRAM. Hand-tuned Xtensa PIE 128-bit SIMD on ESP32-S3 (**2 cycles / 16 MACs**); portable scalar C99 runs real-time on **ESP32-C3 (zero PSRAM, zero FPU/SIMD)**.
    - **Zero-dependency**: Pure C99 (`stdint.h`, `math.h`, `string.h`). Works in ESP-IDF (`>= 5.0`), CMake, Zephyr, STM32, Linux, macOS, and WebAssembly.
@@ -96,9 +97,11 @@ void* arena = heap_caps_aligned_alloc(16, arena_sz, MALLOC_CAP_INTERNAL | MALLOC
 static xz_wake_t wake;
 xz_wake_init(&wake, model_blob, model_size, arena, arena_sz, &cfg);
 
-// Register "Hey Nova" (ARPAbet: HH EY N OW V AH)
-const uint16_t hey_nova[] = {421, 418, 428, 430, 440, 408};
-xz_wake_add_keyword_u16(&wake, 0, "Hey Nova", hey_nova, 6, NULL, NULL, 0, -2.55f);
+// Parse pronunciation directly on-device (0 B RAM lookup table in Flash):
+uint16_t toks[XZ_WAKE_MAX_KW_TOKENS];
+int n_toks = xz_wake_parse_pronunciation("HH EY N OW V AH", toks, XZ_WAKE_MAX_KW_TOKENS);
+float thr = xz_wake_recommend_threshold(toks, n_toks, /*is_tiny=*/0);
+xz_wake_add_keyword_u16(&wake, 0, "Hey Nova", toks, n_toks, NULL, NULL, 0, thr);
 
 // Feed 16 kHz mono int16 PCM in any chunk size:
 xz_wake_result_t res;
@@ -106,6 +109,22 @@ if (xz_wake_feed(&wake, pcm, num_samples, &res) > 0) {
     printf("Wake word: %s (id=%d, score=%.2f, peak=%ld)\n",
            res.label, res.keyword_id, res.score, (long)res.pcm_peak);
 }
+
+// Release managed keyword allocations when shutting down:
+xz_wake_deinit(&wake);
+```
+
+### Zero-Malloc / PSRAM External Keyword Storage (C++ `std::vector`, Bare-Metal)
+
+```c
+// Allocate each compact keyword (~100-190 B) in caller-owned memory (e.g. PSRAM or static arena)
+// and bind arbitrarily many keywords with zero internal malloc():
+size_t req = xz_wake_keyword_required_bytes(n_toks, n_toks, cfg.decoder.decode_mode, 0);
+void* buf = heap_caps_malloc(req, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+xz_wake_keyword_t* kw = xz_wake_keyword_init(&wake.decoder, buf, req, 0, "Sit down", 0,
+                                             toks, n_toks, NULL, NULL, 0, thr);
+xz_wake_keyword_t* list[] = {kw};
+xz_wake_set_keywords(&wake, list, 1);
 ```
 
 ### Runtime Tuning (No Reload Required)
