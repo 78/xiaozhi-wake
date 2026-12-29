@@ -192,6 +192,13 @@ int xz_wake_decoder_add_keyword_u16(xz_wake_decoder_t* dec, int id, const char* 
         return -1;
     if (dec->num_keywords >= XZ_WAKE_MAX_KEYWORDS)
         return -1;
+    /* In Multi-Head mode, state 0 restarts whenever lp0 >= s_stay0, capping path-local dp_nb at 1
+     * for single-token keywords. Reject impossible N=1 registrations when effective min_nb > 1. */
+    if (dec->cfg.decode_mode == XZ_WAKE_DECODE_MULTI_HEAD && n_tokens == 1) {
+        int eff_min_nb = (dec->cfg.min_nb >= 0) ? dec->cfg.min_nb : 2;
+        if (eff_min_nb > 1)
+            return -1;
+    }
 
     int idx = dec->num_keywords++;
     xz_wake_keyword_t* kw = &dec->keywords[idx];

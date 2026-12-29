@@ -230,6 +230,14 @@ def main():
             item = {"text": kw, "tokens": toks}
             tok_names = toks
 
+        if len(toks) == 0:
+            raise ValueError(f"Keyword '{kw}' produced 0 tokens")
+        if decode_mode == 2 and len(toks) == 1 and args.min_nb > 1:
+            raise ValueError(
+                f"Single-token keyword '{kw}' cannot trigger in Multi-Head mode with min_nb={args.min_nb} (> 1); "
+                "use a multi-token keyword or pass --min-nb 1 explicitly."
+            )
+
         if custom_thr is not None:
             item["threshold"] = custom_thr
         if abs(kw_sens_off) > 1e-6:

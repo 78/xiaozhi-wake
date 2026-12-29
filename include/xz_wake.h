@@ -44,7 +44,7 @@ typedef struct {
     float score;          /* Decoder score (higher = stronger match) */
     int32_t pcm_peak;     /* Sliding 1.0s PCM peak amplitude at trigger time */
     int dur_frames;       /* Matched span duration in 40 ms frames */
-    int active_nb;        /* Active non-blank frames in 1.0s window across keyword head(s) */
+    int active_nb; /* Active non-blank frames inside matched DP span across keyword head(s) */
     float worst_token_lp; /* Weakest token peak log-prob in the matched sequence */
     int steps_run;        /* Number of 40 ms network steps executed in this call */
 } xz_wake_result_t;

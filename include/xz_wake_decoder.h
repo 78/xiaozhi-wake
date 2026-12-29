@@ -57,9 +57,10 @@ typedef struct {
     int max_blank_gap;    /* Default syllable-head max blank gap (default 8 = 320ms) */
     int en_max_blank_gap; /* Default phoneme-head max blank gap (default 5 = 200ms) */
     int max_tok_stay;     /* Legacy Peak-Stay max stay frames per token (default 6) */
-    int min_nb;           /* Default min non-blank frames in 1.0s sliding window (default 2) */
-    int en_min_nb;        /* Default phoneme-head min non-blank frames for N>=5 (default 3) */
-    int cooldown_frames;  /* Refractory period after trigger (default 35 = 1.4s) */
+    int min_nb;    /* Default min active non-blank frames inside matched DP span (default 2) */
+    int en_min_nb; /* Default phoneme-head min active non-blank frames inside matched DP span for
+                      N>=5 (default 3) */
+    int cooldown_frames; /* Refractory period after trigger (default 35 = 1.4s) */
 } xz_wake_decoder_cfg_t;
 
 typedef struct {
@@ -105,7 +106,6 @@ typedef struct {
     float last_worst_token_lp;
 
     /* Scratch buffers stored inside struct (keeps audio task stack tiny!) */
-    float scratch_eff_lp[XZ_WAKE_MAX_VOCAB_SIZE];
     float scratch_next_score[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
     float scratch_next_prev_min[2 * XZ_WAKE_MAX_KW_TOKENS + 1];
     float scratch_next_cur_peak[2 * XZ_WAKE_MAX_KW_TOKENS + 1];

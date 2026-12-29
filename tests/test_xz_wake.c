@@ -796,6 +796,47 @@ static void test_zh3_short_syllable_floor(void) {
     printf("[PASS] test_zh3_short_syllable_floor\n");
 }
 
+static void test_single_token_keyword_guard(void) {
+    const uint16_t kw1[] = {216}; /* ni */
+    const uint16_t kw4[] = {216, 115, 345, 387};
+
+    /* 1) Default Multi-Head config (min_nb=2): N=1 cannot trigger -> MUST be rejected */
+    xz_wake_decoder_cfg_t cfg;
+    xz_wake_decoder_default_cfg(&cfg);
+    xz_wake_decoder_t dec;
+    xz_wake_decoder_init(&dec, &cfg);
+    xz_wake_decoder_init_uni448_heads(&dec);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 1, "ni", kw1, 1, NULL, NULL, 0, -1.10f) == -1);
+    assert(dec.num_keywords == 0);
+
+    /* Mixed invalid + valid registration: valid keyword still registers and triggers cleanly */
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 2, "ni hao xiao zhi", kw4, 4, NULL, NULL, 0,
+                                           -2.80f) == 0);
+    assert(dec.num_keywords == 1);
+    assert(feed_spaced_tokens(&dec, kw4, 4, 448, 1) == 2);
+
+    /* 2) Explicit min_nb=1 allows N=1 and triggers cleanly */
+    cfg.min_nb = 1;
+    xz_wake_decoder_init(&dec, &cfg);
+    xz_wake_decoder_init_uni448_heads(&dec);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 1, "ni", kw1, 1, NULL, NULL, 0, -1.10f) == 0);
+    assert(dec.num_keywords == 1);
+    float lp[448];
+    for (int v = 0; v < 448; ++v)
+        lp[v] = -40.0f;
+    lp[445] = logf(0.50f);
+    lp[0] = logf(0.01f);
+    lp[216] = logf(0.49f);
+    assert(xz_wake_decoder_step(&dec, lp, 448, NULL) == 1);
+
+    /* 3) Legacy non-multi-head mode preserves N=1 registration behavior */
+    xz_wake_decoder_default_cfg(&cfg);
+    cfg.decode_mode = XZ_WAKE_DECODE_PEAK_STAY;
+    xz_wake_decoder_init(&dec, &cfg);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 1, "ni", kw1, 1, NULL, NULL, 0, -1.10f) == 0);
+    printf("[PASS] test_single_token_keyword_guard\n");
+}
+
 static void test_real_model_streaming(const char* xzwk_path) {
     FILE* fp = fopen(xzwk_path, "rb");
     if (!fp) {
@@ -864,6 +905,7 @@ int main(int argc, char** argv) {
     test_path_local_activity_gate();
     test_prefix_support_and_duration_gates();
     test_zh3_short_syllable_floor();
+    test_single_token_keyword_guard();
     for (int i = 1; i < argc; ++i) {
         test_real_model_streaming(argv[i]);
     }
