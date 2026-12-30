@@ -952,6 +952,63 @@ static void test_pronunciation_parser_and_fuzzy_expansion(void) {
     printf("[PASS] test_pronunciation_parser_and_fuzzy_expansion\n");
 }
 
+static void test_net_header_validation(void) {
+    xz_wake_model_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = XZ_WAKE_MAGIC;
+    hdr.version = XZ_WAKE_FORMAT_VERSION;
+    hdr.n_mels = XZ_WAKE_N_MELS;
+    hdr.stem1_ch = 32;
+    hdr.stem2_ch = 16;
+    hdr.ch = 16;
+    hdr.hidden = 16;
+    hdr.num_blocks = 1;
+    hdr.dw_kernel = 3;
+    hdr.vocab_size = 16;
+    hdr.total_size = (uint32_t)sizeof(hdr);
+    hdr.res_shift[0] = 30;
+
+    /* Valid boundary header passes validation */
+    assert(xz_wake_net_arena_size(&hdr, sizeof(hdr)) > 0);
+
+    xz_wake_model_header_t bad;
+    uint8_t dummy_arena[65536] __attribute__((aligned(16)));
+
+    /* stem1_ch == 0 */
+    bad = hdr;
+    bad.stem1_ch = 0;
+    assert(xz_wake_net_arena_size(&bad, sizeof(bad)) == 0);
+    assert(xz_wake_net_init(&bad, sizeof(bad), dummy_arena, sizeof(dummy_arena)) == NULL);
+
+    /* stem1_ch > 32 would overflow stack patch buffer in run_stem2_step */
+    bad = hdr;
+    bad.stem1_ch = 33;
+    assert(xz_wake_net_arena_size(&bad, sizeof(bad)) == 0);
+    assert(xz_wake_net_init(&bad, sizeof(bad), dummy_arena, sizeof(dummy_arena)) == NULL);
+
+    /* stem2_ch == 0 */
+    bad = hdr;
+    bad.stem2_ch = 0;
+    assert(xz_wake_net_arena_size(&bad, sizeof(bad)) == 0);
+
+    /* total_size < sizeof(hdr) or > blob_size */
+    bad = hdr;
+    bad.total_size = 0;
+    assert(xz_wake_net_arena_size(&bad, sizeof(bad)) == 0);
+    bad.total_size = (uint32_t)(sizeof(bad) - 1u);
+    assert(xz_wake_net_arena_size(&bad, sizeof(bad)) == 0);
+    bad.total_size = (uint32_t)(sizeof(bad) + 1u);
+    assert(xz_wake_net_arena_size(&bad, sizeof(bad)) == 0);
+
+    /* res_shift[b] > 30 would invoke UB in bit shifts */
+    bad = hdr;
+    bad.res_shift[0] = 31;
+    assert(xz_wake_net_arena_size(&bad, sizeof(bad)) == 0);
+    assert(xz_wake_net_init(&bad, sizeof(bad), dummy_arena, sizeof(dummy_arena)) == NULL);
+
+    printf("[PASS] test_net_header_validation\n");
+}
+
 static void test_real_model_streaming(const char* xzwk_path) {
     FILE* fp = fopen(xzwk_path, "rb");
     if (!fp) {
@@ -1024,6 +1081,7 @@ int main(int argc, char** argv) {
     test_single_token_keyword_guard();
     test_dynamic_unlimited_keywords_and_compact_memory();
     test_pronunciation_parser_and_fuzzy_expansion();
+    test_net_header_validation();
     for (int i = 1; i < argc; ++i) {
         test_real_model_streaming(argv[i]);
     }

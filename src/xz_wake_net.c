@@ -10,6 +10,7 @@
 #include <string.h>
 
 #define XZ_ALIGN16(x) (((size_t)(x) + 15u) & ~((size_t)15u))
+#define XZ_WAKE_MAX_STEM1_CH 32u
 
 /*
  * Single-cycle hardware-friendly fixed-point requantization (zero __ashrdi3 calls):
@@ -138,7 +139,17 @@ static const uint8_t* parse_layer(const uint8_t* p, const uint8_t* end, size_t w
     size_t b_sz = XZ_ALIGN16(out_ch * sizeof(int32_t));
     size_t m_sz = XZ_ALIGN16(out_ch * sizeof(int32_t));
     size_t s_sz = XZ_ALIGN16(out_ch * sizeof(int8_t));
-    if ((size_t)(end - p) < w_sz + b_sz + m_sz + s_sz)
+    size_t rem = (size_t)(end - p);
+    if (rem < w_sz)
+        return NULL;
+    rem -= w_sz;
+    if (rem < b_sz)
+        return NULL;
+    rem -= b_sz;
+    if (rem < m_sz)
+        return NULL;
+    rem -= m_sz;
+    if (rem < s_sz)
         return NULL;
     lp->w = (const int8_t*)p;
     p += w_sz;
@@ -158,6 +169,10 @@ static int validate_header(const xz_wake_model_header_t* h, size_t blob_size) {
         return 0;
     if (h->n_mels != XZ_WAKE_N_MELS)
         return 0;
+    if (h->stem1_ch == 0 || h->stem1_ch > XZ_WAKE_MAX_STEM1_CH)
+        return 0;
+    if (h->stem2_ch == 0)
+        return 0;
     if (h->num_blocks == 0 || h->num_blocks > XZ_WAKE_MAX_BLOCKS)
         return 0;
     if (h->ch == 0 || (h->ch & 15) != 0)
@@ -168,8 +183,12 @@ static int validate_header(const xz_wake_model_header_t* h, size_t blob_size) {
         return 0;
     if (h->dw_kernel != 3 && h->dw_kernel != 5)
         return 0;
-    if (h->total_size > blob_size)
+    if (h->total_size < sizeof(xz_wake_model_header_t) || h->total_size > blob_size)
         return 0;
+    for (uint16_t b = 0; b < h->num_blocks; ++b) {
+        if (h->res_shift[b] > 30)
+            return 0;
+    }
     return 1;
 }
 
@@ -216,7 +235,7 @@ xz_wake_net_t* xz_wake_net_init(const void* model_blob, size_t blob_size, void* 
 
     const xz_wake_model_header_t* h = (const xz_wake_model_header_t*)model_blob;
     const uint8_t* base = (const uint8_t*)model_blob;
-    const uint8_t* end = base + blob_size;
+    const uint8_t* end = base + h->total_size;
     const uint8_t* p = base + XZ_ALIGN16(sizeof(xz_wake_model_header_t));
 
     memset(arena_buf, 0, needed);
@@ -344,7 +363,7 @@ static void run_stem2_step(const xz_wake_net_t* net, const int8_t* h0, const int
     const int s2 = net->hdr->stem2_ch;
     const int8_t* rows[3] = {h0, h1, h2};
     const int w_stride = 9 * s1;
-    int8_t patch[9 * 32 + 16] __attribute__((aligned(16)));
+    int8_t patch[9 * XZ_WAKE_MAX_STEM1_CH + 16] __attribute__((aligned(16)));
 
     for (int f_out = 0; f_out < 10; ++f_out) {
         int fc = 2 * f_out;
