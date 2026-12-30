@@ -952,6 +952,129 @@ static void test_pronunciation_parser_and_fuzzy_expansion(void) {
     printf("[PASS] test_pronunciation_parser_and_fuzzy_expansion\n");
 }
 
+static void test_prefix_deferral(void) {
+    assert(sizeof(xz_wake_decoder_t) < 2048);
+
+    /* Exact prefix pair: A B C (id=10) vs A B C D (id=11), plus unrelated word (id=12) */
+    uint16_t kw_short[3];
+    uint16_t kw_long[4];
+    uint16_t kw_unrel[4];
+    assert(xz_wake_parse_pronunciation("da kai deng", kw_short, 3) == 3);
+    assert(xz_wake_parse_pronunciation("da kai deng guang", kw_long, 4) == 4);
+    assert(xz_wake_parse_pronunciation("ni hao xiao zhi", kw_unrel, 4) == 4);
+
+    /* Near-prefix pair: guan bi sheng yin (id=20) vs guan bi shou yin ji (id=21) */
+    uint16_t kw_near_s[4];
+    uint16_t kw_near_l[5];
+    assert(xz_wake_parse_pronunciation("guan bi sheng yin", kw_near_s, 4) == 4);
+    assert(xz_wake_parse_pronunciation("guan bi shou yin ji", kw_near_l, 5) == 5);
+
+    xz_wake_decoder_cfg_t cfg;
+    xz_wake_decoder_default_cfg(&cfg);
+    xz_wake_decoder_t dec;
+    float lp[448];
+
+    /* 1) Default prefix_defer_frames=0 triggers shorter exact prefix immediately */
+    xz_wake_decoder_init(&dec, &cfg);
+    xz_wake_decoder_init_uni448_heads(&dec);
+    assert(dec.cfg.prefix_defer_frames == 0);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 10, "da kai deng", kw_short, 3, NULL, NULL, 0,
+                                           -2.00f) >= 0);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 11, "da kai deng guang", kw_long, 4, NULL, NULL,
+                                           0, -2.80f) >= 0);
+    assert(feed_spaced_tokens(&dec, kw_short, 3, 448, 1) == 10);
+    xz_wake_decoder_deinit(&dec);
+
+    /* 2) prefix_defer_frames=6: exact longer word supersedes shorter prefix */
+    cfg.prefix_defer_frames = 6;
+    xz_wake_decoder_init(&dec, &cfg);
+    xz_wake_decoder_init_uni448_heads(&dec);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 10, "da kai deng", kw_short, 3, NULL, NULL, 0,
+                                           -2.00f) >= 0);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 11, "da kai deng guang", kw_long, 4, NULL, NULL,
+                                           0, -2.80f) >= 0);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 12, "ni hao xiao zhi", kw_unrel, 4, NULL, NULL, 0,
+                                           -2.80f) >= 0);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 20, "guan bi sheng yin", kw_near_s, 4, NULL, NULL,
+                                           0, -2.80f) >= 0);
+    assert(xz_wake_decoder_add_keyword_u16(&dec, 21, "guan bi shou yin ji", kw_near_l, 5, NULL,
+                                           NULL, 0, -3.15f) >= 0);
+
+    /* Saying "da kai deng" alone: deferred at frame 5, commits id=10 within 6 frames of silence */
+    int hit = feed_spaced_tokens(&dec, kw_short, 3, 448, 1);
+    assert(hit == -1);
+    assert(dec.pending_id == 10);
+    int silence_hits = 0;
+    for (int f = 0; f < 8; ++f) {
+        fill_silent_uni448(lp);
+        int r = xz_wake_decoder_step(&dec, lp, 448, NULL);
+        if (r >= 0) {
+            assert(r == 10);
+            silence_hits++;
+        }
+    }
+    assert(silence_hits == 1);
+
+    /* Saying "da kai deng guang": longer word supersedes id=10 and fires id=11 */
+    xz_wake_decoder_reset(&dec);
+    hit = feed_spaced_tokens(&dec, kw_short, 3, 448, 1);
+    assert(hit == -1 && dec.pending_id == 10);
+    fill_silent_uni448(lp);
+    assert(xz_wake_decoder_step(&dec, lp, 448, NULL) == -1);
+    emit_token_frame(lp, kw_long[3]);
+    assert(xz_wake_decoder_step(&dec, lp, 448, NULL) == 11);
+    assert(dec.pending_id == -1);
+
+    /* Near-prefix: saying "guan bi shou yin ji" (with fuzzy/ambiguous 3rd syllable) fires id=21 */
+    xz_wake_decoder_reset(&dec);
+    for (int i = 0; i < 4; ++i) {
+        emit_token_frame(lp, kw_near_l[i]);
+        if (i == 2) {
+            /* Both sheng and shou plausible on syllable 3 */
+            lp[kw_near_s[2]] = -0.35f;
+            lp[kw_near_l[2]] = -0.45f;
+        }
+        int r = xz_wake_decoder_step(&dec, lp, 448, NULL);
+        assert(r != 20);
+        if (i < 3) {
+            fill_silent_uni448(lp);
+            r = xz_wake_decoder_step(&dec, lp, 448, NULL);
+            assert(r != 20);
+        }
+    }
+    fill_silent_uni448(lp);
+    assert(xz_wake_decoder_step(&dec, lp, 448, NULL) == -1);
+    emit_token_frame(lp, kw_near_l[4]);
+    assert(xz_wake_decoder_step(&dec, lp, 448, NULL) == 21);
+
+    /* Non-overlapping keyword triggers immediately with 0 frames extra latency */
+    xz_wake_decoder_reset(&dec);
+    assert(feed_spaced_tokens(&dec, kw_unrel, 4, 448, 1) == 12);
+    assert(dec.pending_id == -1);
+
+    /* Disabling or removing pending keyword mid-deferral cancels cleanly */
+    xz_wake_decoder_reset(&dec);
+    assert(feed_spaced_tokens(&dec, kw_short, 3, 448, 1) == -1 && dec.pending_id == 10);
+    assert(xz_wake_decoder_set_keyword_enabled(&dec, 10, 0) == 0);
+    assert(dec.pending_id == -1);
+    for (int f = 0; f < 8; ++f) {
+        fill_silent_uni448(lp);
+        assert(xz_wake_decoder_step(&dec, lp, 448, NULL) == -1);
+    }
+    assert(xz_wake_decoder_set_keyword_enabled(&dec, 10, 1) == 0);
+    xz_wake_decoder_reset(&dec);
+    assert(feed_spaced_tokens(&dec, kw_short, 3, 448, 1) == -1 && dec.pending_id == 10);
+    assert(xz_wake_decoder_remove_keyword(&dec, 10) == 0);
+    assert(dec.pending_id == -1);
+
+    /* Setting prefix_defer_frames=0 cancels any active pending trigger */
+    xz_wake_decoder_set_prefix_defer_frames(&dec, 0);
+    assert(dec.cfg.prefix_defer_frames == 0);
+    xz_wake_decoder_deinit(&dec);
+
+    printf("[PASS] test_prefix_deferral (dec=%zuB)\n", sizeof(xz_wake_decoder_t));
+}
+
 static void test_net_header_validation(void) {
     xz_wake_model_header_t hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -1082,6 +1205,7 @@ int main(int argc, char** argv) {
     test_dynamic_unlimited_keywords_and_compact_memory();
     test_pronunciation_parser_and_fuzzy_expansion();
     test_net_header_validation();
+    test_prefix_deferral();
     for (int i = 1; i < argc; ++i) {
         test_real_model_streaming(argv[i]);
     }
