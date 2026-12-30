@@ -64,6 +64,8 @@ typedef struct {
     int en_min_nb; /* Default phoneme-head min active non-blank frames inside matched DP span for
                       N>=5 (default 3) */
     int cooldown_frames; /* Refractory period after trigger (default 35 = 1.4s) */
+    int prefix_defer_frames; /* Opt-in deferral window when a live longer prefix competitor exists
+                                (default 0 = immediate trigger; e.g. 4-6 = 160-240 ms) */
 } xz_wake_decoder_cfg_t;
 
 /* Compact 16-byte CTC-DP state slot (float score + Q8 log-probs + 4x u8 counters) */
@@ -127,6 +129,13 @@ typedef struct {
 
     int32_t frame_idx;
     int32_t cooldown_until;
+    int pending_id;
+    int32_t pending_deadline;
+    float pending_score;
+    int pending_dur;
+    int pending_nb;
+    float pending_worst;
+    uint8_t pending_n_tokens;
     float filler_prefix[XZ_WAKE_FILLER_HIST_LEN];
     float filler_cum;
     float last_best_score;
@@ -196,6 +205,7 @@ int xz_wake_decoder_remove_keyword(xz_wake_decoder_t* dec, int id);
 /* Runtime parameter setters (safe between frames; zero model reload) */
 void xz_wake_decoder_set_sensitivity_offset(xz_wake_decoder_t* dec, float offset);
 void xz_wake_decoder_set_cross_head_alpha(xz_wake_decoder_t* dec, float alpha);
+void xz_wake_decoder_set_prefix_defer_frames(xz_wake_decoder_t* dec, int frames);
 void xz_wake_decoder_set_active_head_mask(xz_wake_decoder_t* dec, uint8_t head_mask);
 void xz_wake_decoder_set_language_mode(xz_wake_decoder_t* dec, int language_mode);
 int xz_wake_decoder_set_keyword_threshold(xz_wake_decoder_t* dec, int id, float custom_threshold);

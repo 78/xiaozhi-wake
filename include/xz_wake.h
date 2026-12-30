@@ -111,6 +111,7 @@ int xz_wake_remove_keyword(xz_wake_t* wake, int id);
 /* Runtime tuning setters */
 void xz_wake_set_sensitivity_offset(xz_wake_t* wake, float offset);
 void xz_wake_set_cross_head_alpha(xz_wake_t* wake, float alpha);
+void xz_wake_set_prefix_defer_frames(xz_wake_t* wake, int frames);
 void xz_wake_set_min_pcm_peak(xz_wake_t* wake, int32_t min_pcm_peak);
 void xz_wake_set_active_head_mask(xz_wake_t* wake, uint8_t head_mask);
 void xz_wake_set_language_mode(xz_wake_t* wake, int language_mode);

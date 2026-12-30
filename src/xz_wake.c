@@ -135,6 +135,11 @@ void xz_wake_set_cross_head_alpha(xz_wake_t* wake, float alpha) {
         xz_wake_decoder_set_cross_head_alpha(&wake->decoder, alpha);
 }
 
+void xz_wake_set_prefix_defer_frames(xz_wake_t* wake, int frames) {
+    if (wake)
+        xz_wake_decoder_set_prefix_defer_frames(&wake->decoder, frames);
+}
+
 void xz_wake_set_min_pcm_peak(xz_wake_t* wake, int32_t min_pcm_peak) {
     if (wake)
         wake->min_pcm_peak = (min_pcm_peak > 0) ? min_pcm_peak : 0;

@@ -107,6 +107,43 @@ def unpack_assets_bin(blob: bytes) -> List[tuple[str, bytes]]:
     return files
 
 
+def detect_prefix_collisions(kw_list: List[dict]) -> List[tuple[str, str, str]]:
+    """Detect enabled keyword pairs where a shorter word can hijack a longer word before completion.
+
+    Returns a list of (short_text, long_text, kind) tuples where kind is:
+      - "exact/fuzzy prefix": every position of the shorter word overlaps the longer word's token/alt set
+      - "near-prefix": length >= 3, first token overlaps, and >= (len - 1) positions overlap
+    """
+    enabled = [kw for kw in kw_list if kw.get("enabled", True)]
+
+    def _token_sets(kw: dict) -> List[set[int]]:
+        toks = kw["tokens"]
+        alts = kw.get("alt_tokens") or []
+        sets: List[set[int]] = []
+        for i, t in enumerate(toks):
+            s = {int(t)}
+            if i < len(alts) and alts[i]:
+                s.update(int(a) for a in alts[i] if int(a) != 0)
+            sets.append(s)
+        return sets
+
+    kw_sets = [(kw["text"], _token_sets(kw)) for kw in enabled]
+    collisions: List[tuple[str, str, str]] = []
+    for short_text, s_sets in kw_sets:
+        n = len(s_sets)
+        if n < 2:
+            continue
+        for long_text, l_sets in kw_sets:
+            if len(l_sets) <= n:
+                continue
+            matches = sum(1 for i in range(n) if s_sets[i] & l_sets[i])
+            if matches == n:
+                collisions.append((short_text, long_text, "exact/fuzzy prefix"))
+            elif n >= 3 and matches >= n - 1 and (s_sets[0] & l_sets[0]):
+                collisions.append((short_text, long_text, "near-prefix"))
+    return collisions
+
+
 def _parse_kw_arg(raw_kw: str) -> tuple[str, Optional[str], Optional[float], float, bool]:
     """
     Parse keyword specification with optional explicit tokens, base threshold, sensitivity offset, and enabled flag:
@@ -177,6 +214,8 @@ def main():
     ap.add_argument("--zh-nb-blk-lp", type=float, default=-0.10)
     ap.add_argument("--en-nb-blk-lp", type=float, default=-0.35)
     ap.add_argument("--cooldown-frames", type=int, default=35)
+    ap.add_argument("--prefix-defer-frames", type=int, default=0,
+                    help="Opt-in deferral window in 40ms frames when a shorter keyword collides with a longer one (default: 0; try 4-6 for multi-command sets)")
     ap.add_argument("--no-fuzzy", action="store_true")
     ap.add_argument("--no-mixed-dual-gate", action="store_true",
                     help="Disable requiring both ZH & EN activity on mixed keywords (not recommended)")
@@ -248,6 +287,17 @@ def main():
         print(f"  Keyword '{kw}' (base={custom_thr if custom_thr is not None else threshold:.2f}, off={kw_sens_off:+.2f}, eff={eff_t:.2f}, en={enabled}) -> {len(toks)} tokens: {tok_names}")
         kw_list.append(item)
 
+    if args.prefix_defer_frames < 0:
+        raise ValueError("--prefix-defer-frames must be >= 0")
+    collisions = detect_prefix_collisions(kw_list)
+    for short_t, long_t, kind in collisions:
+        advice = (
+            "consider renaming or passing --prefix-defer-frames 6"
+            if args.prefix_defer_frames == 0
+            else f"mitigated by --prefix-defer-frames {args.prefix_defer_frames}"
+        )
+        print(f"  [WARN] Prefix collision ({kind}): '{short_t}' may hijack '{long_t}' ({advice})")
+
     xiaozhi_wake_obj = {
         "model": "xiaozhi_wake.xzwk",
         "decode_mode": decode_mode,
@@ -273,6 +323,7 @@ def main():
         "zh_nb_blk_lp": args.zh_nb_blk_lp,
         "en_nb_blk_lp": args.en_nb_blk_lp,
         "cooldown_frames": args.cooldown_frames,
+        "prefix_defer_frames": args.prefix_defer_frames,
         "enable_fuzzy": not args.no_fuzzy,
         "mixed_require_both_heads": not args.no_mixed_dual_gate,
         "test_mode": bool(args.test_mode),

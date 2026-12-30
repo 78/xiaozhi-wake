@@ -85,6 +85,85 @@ static inline uint8_t* kw_tok_head_mut(xz_wake_keyword_t* kw) {
     return (uint8_t*)kw + kw->tok_head_off;
 }
 
+static inline const xz_wake_dp_state_t* kw_dp_const(const xz_wake_keyword_t* kw) {
+    return (const xz_wake_dp_state_t*)((const uint8_t*)kw + kw->dp_off);
+}
+
+static void clear_pending(xz_wake_decoder_t* dec) {
+    dec->pending_id = -1;
+    dec->pending_deadline = 0;
+    dec->pending_score = XZ_NEG_INF;
+    dec->pending_dur = 0;
+    dec->pending_nb = 0;
+    dec->pending_worst = XZ_NEG_INF;
+    dec->pending_n_tokens = 0;
+}
+
+static int kw_pos_overlaps(const xz_wake_keyword_t* a, int pos_a, const xz_wake_keyword_t* b,
+                           int pos_b) {
+    const uint16_t* toks_a = kw_alt_toks(a);
+    const uint16_t* toks_b = kw_alt_toks(b);
+    const int off_a = (int)kw_alt_offsets(a)[pos_a];
+    const int cnt_a = (int)kw_alt_cnt(a)[pos_a];
+    const int off_b = (int)kw_alt_offsets(b)[pos_b];
+    const int cnt_b = (int)kw_alt_cnt(b)[pos_b];
+    for (int i = 0; i < cnt_a; ++i) {
+        const uint16_t ta = toks_a[off_a + i];
+        for (int j = 0; j < cnt_b; ++j) {
+            if (ta == toks_b[off_b + j]) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+static int kw_is_prefix_competitor(const xz_wake_keyword_t* shorter,
+                                   const xz_wake_keyword_t* longer) {
+    if (!shorter || !longer || shorter == longer)
+        return 0;
+    if (longer->n_tokens <= shorter->n_tokens || shorter->n_tokens < 2)
+        return 0;
+    const int n = (int)shorter->n_tokens;
+    int matches = 0;
+    for (int i = 0; i < n; ++i) {
+        if (kw_pos_overlaps(shorter, i, longer, i)) {
+            ++matches;
+        }
+    }
+    if (matches == n)
+        return 1;
+    if (n >= 3 && matches >= n - 1 && kw_pos_overlaps(shorter, 0, longer, 0))
+        return 1;
+    return 0;
+}
+
+static int has_live_longer_competitor(const xz_wake_decoder_t* dec,
+                                      const xz_wake_keyword_t* shorter, uint8_t forced_mask) {
+    if (!dec->keywords || !shorter)
+        return 0;
+    const int start_s = 2 * ((int)shorter->n_tokens - 1);
+    for (int k = 0; k < dec->num_keywords; ++k) {
+        const xz_wake_keyword_t* other = dec->keywords[k];
+        if (!other || !other->enabled || other == shorter)
+            continue;
+        if (forced_mask != 0 && (other->head_mask & ~forced_mask) != 0)
+            continue;
+        if (!kw_is_prefix_competitor(shorter, other))
+            continue;
+        const int end_s = 2 * (int)other->n_tokens - 2;
+        if (end_s >= (int)other->n_states)
+            continue;
+        const xz_wake_dp_state_t* dp = kw_dp_const(other);
+        for (int s = start_s; s <= end_s; ++s) {
+            if (dp[s].score > XZ_NEG_INF * 0.5f) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static inline uint16_t kw_primary_tok(const xz_wake_keyword_t* kw, int i) {
     return kw_alt_toks(kw)[kw_alt_offsets(kw)[i]];
 }
@@ -179,6 +258,7 @@ void xz_wake_decoder_default_cfg(xz_wake_decoder_cfg_t* cfg) {
     cfg->min_nb = 2;
     cfg->en_min_nb = 3;
     cfg->cooldown_frames = 35;
+    cfg->prefix_defer_frames = 0;
 }
 
 void xz_wake_decoder_init_uni448_heads(xz_wake_decoder_t* dec) {
@@ -258,6 +338,7 @@ void xz_wake_decoder_init(xz_wake_decoder_t* dec, const xz_wake_decoder_cfg_t* c
     dec->last_dur_frames = 0;
     dec->last_active_nb = 0;
     dec->last_worst_token_lp = XZ_NEG_INF;
+    clear_pending(dec);
 }
 
 void xz_wake_decoder_set_allocator(xz_wake_decoder_t* dec, xz_wake_alloc_fn alloc_fn,
@@ -284,6 +365,7 @@ void xz_wake_decoder_reset(xz_wake_decoder_t* dec) {
     dec->last_dur_frames = 0;
     dec->last_active_nb = 0;
     dec->last_worst_token_lp = XZ_NEG_INF;
+    clear_pending(dec);
     if (dec->keywords) {
         for (int i = 0; i < dec->num_keywords; ++i) {
             if (dec->keywords[i]) {
@@ -459,6 +541,7 @@ int xz_wake_decoder_set_keywords(xz_wake_decoder_t* dec, xz_wake_keyword_t** key
     dec->num_keywords = num_keywords;
     dec->keywords_cap = num_keywords;
     dec->owns_keywords = 0;
+    clear_pending(dec);
     refresh_keyword_heads(dec);
     return 0;
 }
@@ -542,6 +625,9 @@ int xz_wake_decoder_remove_keyword(xz_wake_decoder_t* dec, int id) {
             }
             dec->num_keywords--;
             dec->keywords[dec->num_keywords] = NULL;
+            if (dec->pending_id == id) {
+                clear_pending(dec);
+            }
             return 0;
         }
     }
@@ -556,6 +642,17 @@ void xz_wake_decoder_set_sensitivity_offset(xz_wake_decoder_t* dec, float offset
 void xz_wake_decoder_set_cross_head_alpha(xz_wake_decoder_t* dec, float alpha) {
     if (dec)
         dec->cfg.cross_head_alpha = (alpha > 0.0f) ? alpha : 0.0f;
+}
+
+void xz_wake_decoder_set_prefix_defer_frames(xz_wake_decoder_t* dec, int frames) {
+    if (!dec)
+        return;
+    if (frames <= 0) {
+        dec->cfg.prefix_defer_frames = 0;
+        clear_pending(dec);
+    } else {
+        dec->cfg.prefix_defer_frames = frames;
+    }
 }
 
 void xz_wake_decoder_set_active_head_mask(xz_wake_decoder_t* dec, uint8_t head_mask) {
@@ -614,6 +711,9 @@ int xz_wake_decoder_set_keyword_enabled(xz_wake_decoder_t* dec, int id, int enab
             dec->keywords[i]->enabled = enabled ? 1 : 0;
             if (!dec->keywords[i]->enabled) {
                 xz_wake_keyword_reset(dec->keywords[i], dec->cfg.decode_mode);
+                if (dec->pending_id == id) {
+                    clear_pending(dec);
+                }
             }
             return 0;
         }
@@ -784,10 +884,33 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
     }
 
     int triggered_id = -1;
+    const xz_wake_keyword_t* triggered_kw = NULL;
     float best_trig_score = XZ_NEG_INF;
     int trig_dur = 0;
     int trig_nb = 0;
     float trig_worst = XZ_NEG_INF;
+
+    const int defer_frames = (dec->cfg.prefix_defer_frames > 0) ? dec->cfg.prefix_defer_frames : 0;
+    const xz_wake_keyword_t* pending_kw = NULL;
+    if (defer_frames > 0 && dec->pending_id >= 0 && dec->keywords) {
+        for (int k = 0; k < dec->num_keywords; ++k) {
+            const xz_wake_keyword_t* kw = dec->keywords[k];
+            if (kw && kw->enabled && kw->id == dec->pending_id &&
+                (forced_mask == 0 || (kw->head_mask & ~forced_mask) == 0)) {
+                pending_kw = kw;
+                break;
+            }
+        }
+        if (!pending_kw) {
+            clear_pending(dec);
+        }
+    }
+    const xz_wake_keyword_t* longer_kw = NULL;
+    int longer_is_prefix = 0;
+    float longer_score = XZ_NEG_INF;
+    int longer_dur = 0;
+    int longer_nb = 0;
+    float longer_worst = XZ_NEG_INF;
 
     float best_score = XZ_NEG_INF;
     int best_id = -1;
@@ -1108,15 +1231,91 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
                     (kw->custom_threshold > -90.0f) ? kw->custom_threshold : dec->cfg.threshold;
                 float thr = base_thr + dec->cfg.sensitivity_offset + kw->sensitivity_offset;
                 if (sc >= thr && t >= dec->cooldown_until) {
-                    if (triggered_id < 0 || sc > best_trig_score) {
+                    int take = 0;
+                    if (triggered_id < 0) {
+                        take = 1;
+                    } else if (defer_frames > 0 && kw_is_prefix_competitor(triggered_kw, kw)) {
+                        take = 1;
+                    } else if (defer_frames > 0 && kw_is_prefix_competitor(kw, triggered_kw)) {
+                        take = 0;
+                    } else if (sc > best_trig_score) {
+                        take = 1;
+                    }
+                    if (take) {
                         triggered_id = kw->id;
+                        triggered_kw = kw;
                         best_trig_score = sc;
                         trig_dur = (int)dp[fend].dur;
                         trig_nb = active_nb;
                         trig_worst = worst;
                     }
+                    if (pending_kw && kw->n_tokens > dec->pending_n_tokens) {
+                        int is_pref = kw_is_prefix_competitor(pending_kw, kw);
+                        if (!longer_kw || (is_pref && !longer_is_prefix) ||
+                            (is_pref == longer_is_prefix && sc > longer_score)) {
+                            longer_kw = kw;
+                            longer_is_prefix = is_pref;
+                            longer_score = sc;
+                            longer_dur = (int)dp[fend].dur;
+                            longer_nb = active_nb;
+                            longer_worst = worst;
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    if (defer_frames > 0) {
+        if (pending_kw) {
+            if (longer_kw) {
+                clear_pending(dec);
+                if (has_live_longer_competitor(dec, longer_kw, forced_mask)) {
+                    dec->pending_id = longer_kw->id;
+                    dec->pending_deadline = t + defer_frames;
+                    dec->pending_score = longer_score;
+                    dec->pending_dur = longer_dur;
+                    dec->pending_nb = longer_nb;
+                    dec->pending_worst = longer_worst;
+                    dec->pending_n_tokens = longer_kw->n_tokens;
+                    triggered_id = -1;
+                } else {
+                    triggered_id = longer_kw->id;
+                    triggered_kw = longer_kw;
+                    best_trig_score = longer_score;
+                    trig_dur = longer_dur;
+                    trig_nb = longer_nb;
+                    trig_worst = longer_worst;
+                }
+            } else {
+                if (triggered_id == dec->pending_id && best_trig_score > dec->pending_score) {
+                    dec->pending_score = best_trig_score;
+                    dec->pending_dur = trig_dur;
+                    dec->pending_nb = trig_nb;
+                    dec->pending_worst = trig_worst;
+                }
+                if (t >= dec->pending_deadline ||
+                    !has_live_longer_competitor(dec, pending_kw, forced_mask)) {
+                    triggered_id = dec->pending_id;
+                    best_trig_score = dec->pending_score;
+                    trig_dur = dec->pending_dur;
+                    trig_nb = dec->pending_nb;
+                    trig_worst = dec->pending_worst;
+                    clear_pending(dec);
+                } else {
+                    triggered_id = -1;
+                }
+            }
+        } else if (triggered_id >= 0 && triggered_kw &&
+                   has_live_longer_competitor(dec, triggered_kw, forced_mask)) {
+            dec->pending_id = triggered_id;
+            dec->pending_deadline = t + defer_frames;
+            dec->pending_score = best_trig_score;
+            dec->pending_dur = trig_dur;
+            dec->pending_nb = trig_nb;
+            dec->pending_worst = trig_worst;
+            dec->pending_n_tokens = triggered_kw->n_tokens;
+            triggered_id = -1;
         }
     }
 
