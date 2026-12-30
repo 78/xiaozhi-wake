@@ -25,7 +25,7 @@ extern "C" {
 
 #define XZ_WAKE_VERSION_MAJOR 0
 #define XZ_WAKE_VERSION_MINOR 2
-#define XZ_WAKE_VERSION_PATCH 2
+#define XZ_WAKE_VERSION_PATCH 3
 
 /* Unified engine configuration */
 typedef struct {
