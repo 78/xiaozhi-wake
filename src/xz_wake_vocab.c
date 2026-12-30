@@ -315,9 +315,9 @@ float xz_wake_recommend_threshold(const uint16_t* tokens, int n_tokens, int is_t
     }
     if (has_zh) {
         if (n_tokens <= 2)
-            return is_tiny ? -1.40f : -1.10f;
+            return is_tiny ? -2.35f : -2.05f;
         if (n_tokens == 3)
-            return is_tiny ? -2.05f : -2.00f;
+            return is_tiny ? -2.65f : -2.45f;
         if (n_tokens == 4)
             return is_tiny ? -2.85f : -2.80f;
         return -3.15f;

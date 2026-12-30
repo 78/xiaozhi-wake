@@ -1082,9 +1082,15 @@ static int step_multi_head(xz_wake_decoder_t* dec, const float* log_probs, int v
                                   ? primary_hd->min_token_floor
                                   : dec->cfg.min_token_floor;
             if (!is_mixed && primary_hd->granularity == XZ_WAKE_GRAN_SYLLABLE && N == 3 &&
-                dec->cfg.zh3_min_token_floor > -90.0f && floor_req > -90.0f &&
-                floor_req < dec->cfg.zh3_min_token_floor) {
-                floor_req = dec->cfg.zh3_min_token_floor;
+                dec->cfg.zh3_min_token_floor > -90.0f && floor_req > -90.0f) {
+                float zh3_floor = dec->cfg.zh3_min_token_floor;
+                float eff_sens = dec->cfg.sensitivity_offset + kw->sensitivity_offset;
+                if (eff_sens < 0.0f) {
+                    zh3_floor += eff_sens;
+                }
+                if (floor_req < zh3_floor) {
+                    floor_req = zh3_floor;
+                }
             }
             if (N <= 2 && floor_req < -7.5f) {
                 floor_req = -7.5f;

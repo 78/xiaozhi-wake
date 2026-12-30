@@ -197,8 +197,8 @@
       return { threshold: n === 4 ? (isTiny ? -2.15 : -2.25) : (isTiny ? -2.55 : -2.65), warning: w };
     }
     if (hasZh) {
-      if (n <= 2) return { threshold: isTiny ? -1.40 : -1.10, warning: "2-syllable Mandarin keywords have high false alarms in zero-shot mode; use >=3 syllables (4 is optimal)." };
-      if (n === 3) return { threshold: isTiny ? -2.05 : -2.00, warning: null };
+      if (n <= 2) return { threshold: isTiny ? -2.35 : -2.05, warning: "2-syllable Mandarin keywords may trigger false alarms; 3+ syllables are recommended." };
+      if (n === 3) return { threshold: isTiny ? -2.65 : -2.45, warning: null };
       if (n === 4) return { threshold: isTiny ? -2.85 : -2.80, warning: null };
       return { threshold: -3.15, warning: null };
     }

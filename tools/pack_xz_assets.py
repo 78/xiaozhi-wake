@@ -41,9 +41,9 @@ def recommend_uni448_v2_threshold(tokens: List[int], is_tiny: bool = False,
         return (-2.55 if is_tiny else -2.65, mix_warn)
     if has_zh:
         if n <= 2:
-            return (-1.40 if is_tiny else -1.10, "2-char Chinese wake word has high FA in zero-shot; use >=3 chars or finetune")
+            return (-2.35 if is_tiny else -2.05, "2-char Chinese wake word may have higher false alarms; >=3 chars recommended")
         if n == 3:
-            return (-2.05 if is_tiny else -2.00, None)
+            return (-2.65 if is_tiny else -2.45, None)
         if n == 4:
             return (-2.85 if is_tiny else -2.80, None)
         return (-3.15, None)

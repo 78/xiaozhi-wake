@@ -64,7 +64,8 @@ Default calibrated thresholds in `tools/pack_xz_assets.py` (Multi-Head `mode=2`)
 | --- | :---: | :---: | --- |
 | English 6–7 phonemes (`EN-Mid`, e.g. `Hey Nova`) | `-2.55` | `-2.60` | `cross_head_alpha`: `0.30 small` / `0.35 tiny`, `en_pref = -4.0 / -5.0` |
 | English 8+ phonemes (`EN-Long`, e.g. `Hey Jarvis`, `Hi Alexa`) | `-2.65` | `-2.75` | `min_dur = 14 (560 ms)`, `en_max_blank_gap = 5` |
-| Mandarin 3-syllable (`ZH-3`, e.g. `xiao bei ke` / `hai xiao zhi`) | `-2.00` | `-2.05` | `zh3_min_token_floor = -4.5`, `min_dur = 5` |
+| Mandarin 2-syllable (`ZH-2`, e.g. `zuo xia` / `wo shou`) | `-2.05` | `-2.35` | Allowed with higher FA risk; >=3 syllables recommended |
+| Mandarin 3-syllable (`ZH-3`, e.g. `xiao bei ke` / `hai xiao zhi`) | `-2.45` | `-2.65` | `zh3_min_token_floor = -4.5` (`-5.0` on tiny), `min_dur = 5` |
 | Mandarin 4-syllable (`ZH-4`, e.g. `ni hao xiao zhi`) | `-2.80` | `-2.85` | `min_token_floor = -7.0`, `min_dur = 7` |
 | Mandarin 5+-syllable (`ZH-5+`, e.g. `zao shang hao xiao zhi`) | `-3.15` | `-3.15` | Blocks TTS self-barge-in |
 

@@ -801,6 +801,27 @@ static void test_zh3_short_syllable_floor(void) {
         }
     }
     assert(hit == 2);
+
+    /* 4) Negative sensitivity_offset relaxes zh3_min_token_floor proportionally (toy/local cmds) */
+    xz_wake_decoder_reset(&dec);
+    dec.keywords[0]->sensitivity_offset = -1.20f; /* zh3_floor: -4.5 + (-1.2) = -5.7 */
+    hit = -1;
+    for (int i = 0; i < 3; ++i) {
+        fill_silent_uni448(lp);
+        lp[XZ_WAKE_UNI448_ZH_BLANK] = -5.0f;
+        lp[kw3[i]] = (i == 2) ? -5.50f : -0.02f;
+        int r = xz_wake_decoder_step(&dec, lp, 448, NULL);
+        if (r >= 0)
+            hit = r;
+        if (i < 2) {
+            fill_silent_uni448(lp);
+            r = xz_wake_decoder_step(&dec, lp, 448, NULL);
+            if (r >= 0)
+                hit = r;
+        }
+    }
+    assert(hit == 1);
+
     xz_wake_decoder_deinit(&dec);
     printf("[PASS] test_zh3_short_syllable_floor\n");
 }
@@ -922,6 +943,10 @@ static void test_pronunciation_parser_and_fuzzy_expansion(void) {
     assert(strcmp(xz_wake_token_name(toks[3]), "zhi") == 0);
     assert(fabsf(xz_wake_recommend_threshold(toks, n, 0) - (-2.80f)) < 1e-4f);
     assert(fabsf(xz_wake_recommend_threshold(toks, n, 1) - (-2.85f)) < 1e-4f);
+    assert(fabsf(xz_wake_recommend_threshold(toks, 2, 0) - (-2.05f)) < 1e-4f);
+    assert(fabsf(xz_wake_recommend_threshold(toks, 2, 1) - (-2.35f)) < 1e-4f);
+    assert(fabsf(xz_wake_recommend_threshold(toks, 3, 0) - (-2.45f)) < 1e-4f);
+    assert(fabsf(xz_wake_recommend_threshold(toks, 3, 1) - (-2.65f)) < 1e-4f);
 
     /* Fuzzy alternates: ni->li, hao->fao?, zhi->zi */
     uint16_t alts[4 * XZ_WAKE_MAX_ALT_TOKENS];
