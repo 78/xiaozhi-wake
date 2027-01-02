@@ -1210,7 +1210,40 @@ static void test_real_model_streaming(const char* xzwk_path) {
     assert(xz_wake_feed_interleaved(&wake, stereo, 1280, 2, 0, &sres) == 0);
     assert(sres.steps_run == 1);
 
+    /* Feed non-zero bipolar signal (exercises bfp_shift > 0 with negative pre-emphasized samples) */
+    int16_t tone[1280];
+    for (int i = 0; i < 1280; ++i) {
+        tone[i] = (int16_t)(4000.0f * sinf(2.0f * 3.1415926f * 440.0f * (float)i / 16000.0f));
+    }
+    xz_wake_result_t tres;
+    assert(xz_wake_feed(&wake, tone, 1280, &tres) == 0);
+    assert(tres.steps_run == 2);
+
     xz_wake_deinit(&wake);
+
+    /* Uninitialized / deinitialized interleaved calls must fail cleanly with -1 */
+    xz_wake_t zero_wake;
+    memset(&zero_wake, 0, sizeof(zero_wake));
+    assert(xz_wake_feed_interleaved(&zero_wake, stereo, 1280, 2, 0, &sres) == -1);
+    assert(xz_wake_feed_interleaved(&zero_wake, stereo, 1280, 1, 0, &sres) == -1);
+    assert(xz_wake_feed_interleaved(&wake, stereo, 1280, 2, 0, &sres) == -1);
+
+    /* Mutate stem1 shift out of [-30, 30] in a copied real blob -> xz_wake_net_init must reject */
+    const xz_wake_model_header_t* hdr = (const xz_wake_model_header_t*)blob;
+    const size_t stem1_w_sz = (((size_t)hdr->stem1_ch * 1U * 3U * 3U) + 15u) & ~(size_t)15u;
+    const size_t stem1_b_sz = (((size_t)hdr->stem1_ch * sizeof(int32_t)) + 15u) & ~(size_t)15u;
+    const size_t stem1_m_sz = (((size_t)hdr->stem1_ch * sizeof(int32_t)) + 15u) & ~(size_t)15u;
+    const size_t shift_off = sizeof(xz_wake_model_header_t) + stem1_w_sz + stem1_b_sz + stem1_m_sz;
+    if (shift_off < (size_t)sz) {
+        int8_t* bad_bytes = (int8_t*)blob;
+        int8_t orig = bad_bytes[shift_off];
+        bad_bytes[shift_off] = 31;
+        assert(xz_wake_net_init(blob, (size_t)sz, arena, arena_sz) == NULL);
+        bad_bytes[shift_off] = -31;
+        assert(xz_wake_net_init(blob, (size_t)sz, arena, arena_sz) == NULL);
+        bad_bytes[shift_off] = orig;
+    }
+
     free(arena_raw);
     free(blob_raw);
     printf("[PASS] test_real_model_streaming (%s, arena=%zu bytes)\n", xzwk_path, arena_sz);

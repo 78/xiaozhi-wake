@@ -269,7 +269,7 @@ int xz_wake_feed(xz_wake_t* wake, const int16_t* pcm, size_t num_samples,
 
 int xz_wake_feed_interleaved(xz_wake_t* wake, const int16_t* pcm, size_t total_samples,
                              int channels, int ch_index, xz_wake_result_t* out_result) {
-    if (!wake || !pcm || channels <= 0 || ch_index < 0 || ch_index >= channels)
+    if (!wake || !wake->net || !pcm || channels <= 0 || ch_index < 0 || ch_index >= channels)
         return -1;
     if (channels == 1) {
         return xz_wake_feed(wake, pcm, total_samples, out_result);
@@ -291,7 +291,10 @@ int xz_wake_feed_interleaved(xz_wake_t* wake, const int16_t* pcm, size_t total_s
             tmp[i] = pcm[(pos + i) * (size_t)channels + (size_t)ch_index];
         }
         xz_wake_result_t step_res;
+        memset(&step_res, 0, sizeof(step_res));
         int ret = xz_wake_feed(wake, tmp, chunk, &step_res);
+        if (ret < 0)
+            return ret;
         agg.steps_run += step_res.steps_run;
         if (step_res.suppressed_quiet) {
             agg.suppressed_quiet = 1;

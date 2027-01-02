@@ -185,7 +185,7 @@ void xz_wake_fbank_process_frame(xz_wake_fbank_t* st,
         int32_t cur = (i < ov_len) ? st->overlap[i] : pcm160[i - ov_len];
         int32_t y = cur - ((prev * 31785 + 16384) >> 15);
         prev = cur;
-        int32_t s = (bfp_shift >= 0) ? (y << bfp_shift) : (y >> 1);
+        int32_t s = (bfp_shift >= 0) ? (int32_t)((uint32_t)y << bfp_shift) : (y >> 1);
         int16_t wv = clamp_s16((s * (int32_t)kPoveyWinQ15[i] + 16384) >> 15);
         if ((i & 1) == 0) {
             st->fft_re[i >> 1] = wv;
