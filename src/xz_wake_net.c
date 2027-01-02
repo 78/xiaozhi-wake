@@ -22,9 +22,9 @@ static inline int32_t xz_requant_s32(int32_t acc, int32_t bias, int32_t mult, in
     int32_t hi = (int32_t)((prod + (prod >= 0 ? (1LL << 30) : -(1LL << 30))) >> 31);
     if (shift > 0) {
         int32_t rnd = 1 << (shift - 1);
-        hi = (hi >= 0) ? ((hi + rnd) >> shift) : -(((-hi) + rnd) >> shift);
+        hi = (hi >= 0) ? ((hi + rnd) >> shift) : -(int32_t)((-(int64_t)hi + rnd) >> shift);
     } else if (shift < 0) {
-        hi <<= (-shift);
+        hi = (int32_t)((uint32_t)hi << (-shift));
     }
     return hi;
 }
@@ -158,6 +158,10 @@ static const uint8_t* parse_layer(const uint8_t* p, const uint8_t* end, size_t w
     lp->mult = (const int32_t*)p;
     p += m_sz;
     lp->shift = (const int8_t*)p;
+    for (size_t i = 0; i < out_ch; ++i) {
+        if (lp->shift[i] < -30 || lp->shift[i] > 30)
+            return NULL;
+    }
     p += s_sz;
     return p;
 }
